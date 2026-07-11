@@ -86,10 +86,21 @@ export function buildInteractiveReportItemFromRag(getters, ragResult, options = 
     textContent = parsedMetadata.content;
   }
 
-  const paperTitle = parsedMetadata?.paper_title || '';
+  const contentTitle =
+    sourceRag.content &&
+    typeof sourceRag.content === 'object' &&
+    sourceRag.content.title != null &&
+    String(sourceRag.content.title).trim()
+      ? String(sourceRag.content.title).trim()
+      : '';
+  const metaPaperName =
+    sourceRag.metadata && typeof sourceRag.metadata === 'object' && sourceRag.metadata.paper_name != null
+      ? String(sourceRag.metadata.paper_name).trim()
+      : '';
+  const paperTitle = contentTitle || parsedMetadata?.paper_title || metaPaperName || '';
   const titleFromMeta =
     parsedMetadata?.figure_title ||
-    sourceRag.content?.title ||
+    contentTitle ||
     sourceRag.metadata?.title ||
     paperTitle ||
     '';

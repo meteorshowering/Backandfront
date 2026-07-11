@@ -266,7 +266,7 @@ onMounted(() => {
   background: #f4f4f4;
   padding: 2px 6px;
   border-radius: 3px;
-  font-family: 'Courier New', monospace;
+  font-family: var(--font-mono);
   font-size: 14px;
 }
 
@@ -276,6 +276,7 @@ onMounted(() => {
   border-radius: 6px;
   overflow-x: auto;
   margin: 15px 0;
+  font-family: var(--font-mono);
 }
 
 .section-content :deep(pre code) {

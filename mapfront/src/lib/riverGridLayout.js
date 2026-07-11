@@ -31,6 +31,20 @@ function _queryResultPlanKey(qr) {
   return `${p.tool_name || ''}|${JSON.stringify(p.args || {})}`;
 }
 
+/** orchestrator_plan.userdo 是否含任意非空记录（与前端策略卡高亮判定一致） */
+function _userdoHasSubstantiveRecords(u) {
+  if (!u || typeof u !== 'object') return false;
+  return Object.keys(u).some((k) => {
+    const v = u[k];
+    if (Array.isArray(v)) return v.length > 0;
+    if (v == null) return false;
+    if (typeof v === 'string') return v.trim().length > 0;
+    if (typeof v === 'number' || typeof v === 'boolean') return true;
+    if (typeof v === 'object') return Object.keys(v).length > 0;
+    return true;
+  });
+}
+
 /** grid_pos [0,0] 表示策略已删除占位，不计入行数、不绘制卡片 */
 export function isStrategySlotTombstone(qr) {
   const gp = qr && qr.orchestrator_plan && qr.orchestrator_plan.grid_pos;
@@ -75,7 +89,16 @@ function _mergeQueryResultsInRound(existing, incoming) {
     }
     const pr = (prev.rag_results || []).length;
     const ir = (qr.rag_results || []).length;
-    map.set(k, ir >= pr ? qr : prev);
+    const pick = ir >= pr ? qr : prev;
+    const drop = ir >= pr ? prev : qr;
+    if (pick && drop && pick.orchestrator_plan && drop.orchestrator_plan) {
+      const uP = pick.orchestrator_plan.userdo;
+      const uD = drop.orchestrator_plan.userdo;
+      if (!_userdoHasSubstantiveRecords(uP) && _userdoHasSubstantiveRecords(uD)) {
+        pick.orchestrator_plan.userdo = JSON.parse(JSON.stringify(uD));
+      }
+    }
+    map.set(k, pick);
   });
   return Array.from(map.values());
 }

@@ -105,11 +105,6 @@ const props = defineProps({
   }
 });
 
-// 调试：打印 item 数据
-console.log('ItemDetail - props.item:', props.item);
-console.log('ItemDetail - original_data:', props.item.original_data);
-console.log('ItemDetail - evaluation:', props.item.original_data?.evaluation);
-      
 // 解析metadata（可能是JSON字符串）
 const parseMetadata = (metadata) => {
   if (!metadata) return null;
@@ -398,20 +393,85 @@ const getInferredInsight = () => {
   return '';
 };
 
-// 获取论文标题（用于顶部显示）
+// 获取论文标题（用于 Paper 区块）：与实验 JSON 一致，优先 retrieval_result.content.title
 const getPaperTitle = () => {
+  const od = props.item.original_data;
+
+  // 图片条目：content.title 多为图题，放在图片下展示；Paper 区块优先论文/文件名来源
+  if (isPictureType()) {
+    let topMeta = od?.metadata;
+    if (typeof topMeta === 'string') {
+      try {
+        topMeta = JSON.parse(topMeta);
+      } catch (e) {
+        topMeta = null;
+      }
+    }
+    if (topMeta && typeof topMeta === 'object') {
+      for (const k of ['source_md', 'paper_name', 'file_name', 'paper_id']) {
+        const v = topMeta[k];
+        if (v != null && String(v).trim()) return String(v).trim();
+      }
+    }
+    if (props.item.paper_title) return props.item.paper_title;
+    const metadata = getParsedMetadata();
+    if (metadata?.paper_title) return metadata.paper_title;
+    return '';
+  }
+
+  if (od?.content && typeof od.content === 'object') {
+    const t = od.content.title;
+    if (t != null && String(t).trim()) return String(t).trim();
+  }
   if (props.item.paper_title) return props.item.paper_title;
-  
+
   const metadata = getParsedMetadata();
   if (metadata?.paper_title) return metadata.paper_title;
-  
+
+  let topMeta = od?.metadata;
+  if (typeof topMeta === 'string') {
+    try {
+      topMeta = JSON.parse(topMeta);
+    } catch (e) {
+      topMeta = null;
+    }
+  }
+  if (topMeta && typeof topMeta === 'object') {
+    const pn = topMeta.paper_name;
+    if (pn != null && String(pn).trim()) return String(pn).trim();
+  }
   return '';
 };
 
-// 获取图片的图标题（figure_title，放在图片下方）
+// 图片下方图题：llmvis 等与实验 JSON 一致，优先 retrieval_result.content.title
 const getFigureTitle = () => {
+  const od = props.item.original_data;
+  if (od?.content && typeof od.content === 'object') {
+    const t = od.content.title;
+    if (t != null && String(t).trim()) return String(t).trim();
+  }
+  let topMeta = od?.metadata;
+  if (typeof topMeta === 'string') {
+    try {
+      topMeta = JSON.parse(topMeta);
+    } catch (e) {
+      topMeta = null;
+    }
+  }
+  if (topMeta && typeof topMeta === 'object') {
+    const mt = topMeta.title;
+    if (mt != null && String(mt).trim()) return String(mt).trim();
+    const cap = topMeta.caption;
+    if (cap != null && String(cap).trim()) return String(cap).trim();
+  }
   const metadata = getParsedMetadata();
-  return metadata?.figure_title || null;
+  if (metadata?.figure_title != null && String(metadata.figure_title).trim()) {
+    return String(metadata.figure_title).trim();
+  }
+  if (metadata?.title != null && String(metadata.title).trim()) {
+    return String(metadata.title).trim();
+  }
+  return '';
 };
 
 // 获取论文信息
@@ -515,6 +575,7 @@ const getBranchActionClass = () => {
   font-size: 12px;
   color: #666;
   line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .text-section {
@@ -574,7 +635,7 @@ const getBranchActionClass = () => {
   background: rgba(0, 0, 0, 0.05);
   padding: 2px 4px;
   border-radius: 3px;
-  font-family: 'Courier New', monospace;
+  font-family: var(--font-mono);
   font-size: 0.9em;
 }
 
@@ -585,6 +646,7 @@ const getBranchActionClass = () => {
   border-radius: 6px;
   overflow-x: auto;
   margin: 0.35em 0;
+  font-family: var(--font-mono);
 }
 
 .markdown-content :deep(pre code) {

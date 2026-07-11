@@ -608,7 +608,7 @@ async def generate_interactive_report_for_experiment(experiment: ExperimentResul
                     else:
                         chunk_id = getattr(ret, "id", "")
                         content = getattr(ret, "content", "")
-                    rag_results.append({"chunk_id": chunk_id, "content": str(content)[:300]})
+                    rag_results.append({"chunk_id": chunk_id, "content": str(content)})
             
             if rag_results:
                 text = await _llm_interactive_report_section(client, title, rag_results)
@@ -645,6 +645,83 @@ async def generate_interactive_report_for_experiment(experiment: ExperimentResul
         final_report=final_report_text
     )
     return experiment
+
+
+async def rewrite_interactive_report_hypothesis_section(
+    experiment: ExperimentResult,
+    section_index: int,
+    subsection_title: str,
+    evidence_items: List[Dict[str, Any]],
+) -> ExperimentResult:
+    """
+    用当前版块内证据重新调用与初次小节撰写相同的 LLM，更新 hypothesis.sections[section_index] 并落盘由调用方完成。
+    evidence_items: [{"id": chunk_id, "text": snippet}, ...]
+    """
+    from protocols import HypothesisStep
+
+    h = experiment.hypothesis
+    if not h or not h.sections:
+        raise ValueError("experiment has no hypothesis.sections")
+    n = len(h.sections)
+    if section_index < 0 or section_index >= n:
+        raise ValueError(f"section_index out of range (0..{n - 1})")
+
+    client = _make_model_client()
+    rag_results: List[Dict[str, Any]] = []
+    for e in evidence_items or []:
+        if not isinstance(e, dict):
+            continue
+        cid = str(e.get("id") or "").strip()
+        if not cid:
+            continue
+        tx = str(e.get("text") or "").strip()
+        rag_results.append({"chunk_id": cid, "content": tx})
+    if not rag_results:
+        raise ValueError("no evidence items for rewrite")
+
+    prev = h.sections[section_index]
+    title = (subsection_title or "").strip() or (prev.step_name or "Untitled")
+    text = await _llm_interactive_report_section(client, title, rag_results)
+
+    new_step = HypothesisStep(
+        step_name=title,
+        prompt=prev.prompt or "Interactive Report Subsection",
+        response=text,
+        agent_name=str(prev.agent_name or "MultiAgentReportSection"),
+        system_message=prev.system_message,
+        timestamp=prev.timestamp,
+        assigned_plan_ids=getattr(prev, "assigned_plan_ids", None),
+    )
+    new_sections = list(h.sections)
+    new_sections[section_index] = new_step
+    experiment.hypothesis = h.model_copy(update={"sections": new_sections})
+    return experiment
+
+
+async def generate_interactive_report_manual_section_text(
+    subsection_title: str,
+    evidence_items: List[Dict[str, Any]],
+) -> str:
+    """
+    手动新建的 Interactive Report 版块：仅根据小标题与用户拖入的证据生成段落正文。
+    不读写 experiment JSON、不更新 hypothesis.sections。
+    evidence_items: [{"id": chunk_id, "text": snippet}, ...]
+    """
+    client = _make_model_client()
+    rag_results: List[Dict[str, Any]] = []
+    for e in evidence_items or []:
+        if not isinstance(e, dict):
+            continue
+        cid = str(e.get("id") or "").strip()
+        if not cid:
+            continue
+        tx = str(e.get("text") or "").strip()
+        rag_results.append({"chunk_id": cid, "content": tx})
+    if not rag_results:
+        raise ValueError("no evidence items for rewrite")
+    title = (subsection_title or "").strip() or "Untitled"
+    return await _llm_interactive_report_section(client, title, rag_results)
+
 
 async def run_multi_agent_parallel_rewrite_workflow(
     query: str,

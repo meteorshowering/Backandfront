@@ -42,7 +42,7 @@
     </section>
 
     <section class="block block-compact">
-      <div class="block-title">Run Settings</div>
+      <div class="block-title">Parameter Settings</div>
 
       <div class="slider-row">
         <div class="slider-label">Max rounds</div>
@@ -89,41 +89,13 @@
     </section>
 
     <section class="block">
-      <div class="block-title">LLM Chat</div>
-      <div class="llm-chat-box">
-        <div class="llm-chat-messages">
-          <div
-            v-for="(m, idx) in llmChatMessages"
-            :key="`m-${idx}`"
-            class="llm-chat-msg"
-            :class="m.role === 'user' ? 'is-user' : 'is-assistant'"
-          >
-            <div class="llm-chat-msg-role">{{ m.role === 'user' ? '你' : '模型' }}</div>
-            <div class="llm-chat-msg-text">{{ m.content }}</div>
-          </div>
-          <div v-if="llmChatSending" class="llm-chat-msg is-assistant is-pending">
-            <div class="llm-chat-msg-role">Model</div>
-            <div class="llm-chat-msg-text">Generating…</div>
-          </div>
-        </div>
-        <div class="llm-chat-input-row">
-          <textarea
-            v-model="llmChatDraft"
-            class="llm-chat-input"
-            rows="2"
-            placeholder="Enter a message, send with Enter (Shift+Enter to newline)"
-            :disabled="llmChatSending"
-            @keydown.enter.exact.prevent="sendLlmChat"
-            @keydown.enter.shift.exact.stop
-          ></textarea>
-          <div class="llm-chat-actions">
-            <button type="button" class="btn btn-submit" :disabled="llmChatSending || !llmChatDraft.trim()" @click="sendLlmChat">
-              Send
-            </button>
-            <button type="button" class="btn" :disabled="llmChatSending || llmChatMessages.length === 0" @click="clearLlmChat">
-              Clear
-            </button>
-          </div>
+      <div class="block-title">Global Prompt</div>
+      <div class="global-prompt-box">
+        <pre class="global-prompt-body">{{ globalPromptDisplayText }}</pre>
+        <div class="global-prompt-footer">
+          <button type="button" class="btn btn-submit global-prompt-apply" @click="applyGlobalPrompt">
+            Apply
+          </button>
         </div>
       </div>
     </section>
@@ -132,7 +104,7 @@
       <div class="block-title">Research History</div>
       <div class="row row-top research-history-row">
         <select class="select" v-model="selectedExperimentFile" @change="$emit('river-select-file', selectedExperimentFile)">
-          <option v-for="f in experimentFiles" :key="f" :value="f">
+          <option v-for="f in experimentFiles" :key="f" :value="f" :title="experimentFileOptionTitle(f)">
             {{ formatExperimentLabel(f) }}
           </option>
         </select>
@@ -140,10 +112,10 @@
       </div>
     </section>
 
-    <section class="backend-status-footer">
+    <!-- <section class="backend-status-footer">
       <span class="backend-status-dot" :class="{ connected: backendConnected }"></span>
       <span>{{ backendConnected ? 'Backend Connected' : 'Backend Disconnected' }}</span>
-    </section>
+    </section> -->
 
   </div>
 </template>
@@ -188,15 +160,21 @@ export default {
       openPlanPrompt: false,
       openEvalPrompt: false,
       experimentFiles: [],
+      /** 与 experimentFiles 项一一对应：相对路径 -> root_goal（来自 /api/experiment-files） */
+      experimentFileRootGoals: {},
       selectedExperimentFile: '',
       searchPlanIteration: 3,
       ragResultPerPlan: 10,
       plansPerRound: 2,
       // 固定为默认评估：不再提供 UI 关闭评估
       skipEvaluation: false,
-      llmChatDraft: '',
-      llmChatSending: false,
-      llmChatMessages: [],
+      /** 左栏「Global Prompt」展示全文；正式稿请整段替换本字符串（或从助手回复中复制示例再粘贴到此处） */
+      globalPromptDisplayText:
+        'You are an expert scientific research assistant for retrieval-augmented literature exploration.\n\n'
+        + '- Ground claims in the retrieved evidence; reference chunk identifiers when the UI or context provides them.\n'
+        + '- If evidence is missing or ambiguous, state the limitation and what kind of further retrieval would help.\n'
+        + '- Prefer precise, neutral academic language suitable for interdisciplinary readers.\n\n',
+        
     };
   },
   methods: {
@@ -281,6 +259,12 @@ export default {
         const files = Array.isArray(data?.files) ? data.files : [];
         const filtered = files.filter(f => typeof f === 'string' && /^experiment.*\.json$/i.test(f));
         this.experimentFiles = filtered;
+        const rg = data?.root_goal_by_path;
+        if (rg && typeof rg === 'object' && !Array.isArray(rg)) {
+          this.experimentFileRootGoals = { ...rg };
+        } else {
+          this.experimentFileRootGoals = {};
+        }
         if (!this.selectedExperimentFile && this.experimentFiles.length > 0) {
           this.selectedExperimentFile = this.experimentFiles[0];
           // 父组件 ref 可能尚未就绪，下一帧再同步到 EnhancedRiverChart.selectedDataFile
@@ -291,11 +275,26 @@ export default {
       } catch (e) {
         console.warn('LeftPanel: 加载 experiment 文件列表失败', e);
         this.experimentFiles = [];
+        this.experimentFileRootGoals = {};
       }
+    },
+
+    experimentFileOptionTitle(path) {
+      if (!path) return '';
+      const raw = this.experimentFileRootGoals && this.experimentFileRootGoals[path];
+      const goal = typeof raw === 'string' ? raw.trim() : '';
+      if (goal) return `${goal}\n\n${path}`;
+      return path;
     },
 
     formatExperimentLabel(path) {
       if (!path) return '';
+      const raw = this.experimentFileRootGoals && this.experimentFileRootGoals[path];
+      const goal = typeof raw === 'string' ? raw.trim() : '';
+      if (goal) {
+        const maxLen = 160;
+        return goal.length > maxLen ? `${goal.slice(0, maxLen)}…` : goal;
+      }
       const name = String(path).split('/').pop() || String(path);
       const m = name.match(/(\d{8})_(\d{6})/);
       if (m) return `${name} (${m[1]} ${m[2]})`;
@@ -319,46 +318,8 @@ export default {
       this.$emit('rag-results-per-plan-change', n);
     },
 
-    async sendLlmChat() {
-      const text = String(this.llmChatDraft || '').trim();
-      if (!text || this.llmChatSending) return;
-      this.llmChatDraft = '';
-      if (!Array.isArray(this.llmChatMessages)) this.llmChatMessages = [];
-      this.llmChatMessages.push({ role: 'user', content: text });
-      this.llmChatSending = true;
-      try {
-        const resp = await fetch('/api/llm-chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            messages: this.llmChatMessages.slice(-16),
-          }),
-        });
-        if (!resp.ok) {
-          const t = await resp.text();
-          throw new Error(`HTTP ${resp.status}: ${t}`);
-        }
-        const data = await resp.json();
-        const ans = String(data?.reply || '').trim();
-        this.llmChatMessages.push({ role: 'assistant', content: ans || '(empty)' });
-        this.$nextTick(() => {
-          try {
-            const el = this.$el?.querySelector?.('.llm-chat-messages');
-            if (el) el.scrollTop = el.scrollHeight;
-          } catch (e) {
-            /* ignore */
-          }
-        });
-      } catch (e) {
-        this.llmChatMessages.push({ role: 'assistant', content: `（请求失败）${e?.message || e}` });
-      } finally {
-        this.llmChatSending = false;
-      }
-    },
-
-    clearLlmChat() {
-      this.llmChatDraft = '';
-      this.llmChatMessages = [];
+    applyGlobalPrompt() {
+      this.$emit('global-prompt-apply', { text: this.globalPromptDisplayText || '' });
     },
   },
   mounted() {
@@ -723,99 +684,48 @@ input[type="range"] {
   border-color: #545b62;
 }
 
-.llm-chat-box {
+.global-prompt-box {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  height: 200px;
+  height: 280px;
   min-height: 140px;
-  max-height: 240px;
+  max-height: 400px;
 }
 
-.llm-chat-messages {
-  border: 1px solid #e6e6e6;
-  border-radius: 8px;
-  background: #fff;
-  padding: 8px;
+.global-prompt-body {
   flex: 1 1 auto;
   min-height: 0;
-  overflow: auto;
-  scrollbar-width: none; /* Firefox */
-  -ms-overflow-style: none; /* IE/Edge legacy */
-}
-
-.llm-chat-messages::-webkit-scrollbar {
-  width: 0;
-  height: 0;
-  display: none; /* Chrome/Safari */
-}
-
-.llm-chat-msg {
-  display: grid;
-  grid-template-columns: 42px 1fr;
-  gap: 8px;
-  padding: 6px 6px;
-  border-radius: 8px;
-  margin-bottom: 6px;
-  border: 1px solid transparent;
-}
-
-.llm-chat-msg:last-child {
-  margin-bottom: 0;
-}
-
-.llm-chat-msg.is-user {
-  background: rgba(59, 130, 246, 0.08);
-  border-color: rgba(59, 130, 246, 0.18);
-}
-
-.llm-chat-msg.is-assistant {
-  background: rgba(15, 23, 42, 0.04);
-  border-color: rgba(148, 163, 184, 0.22);
-}
-
-.llm-chat-msg.is-pending {
-  opacity: 0.85;
-}
-
-.llm-chat-msg-role {
-  font-size: 11px;
-  font-weight: 700;
-  color: #334155;
-  padding-top: 1px;
-}
-
-.llm-chat-msg-text {
-  font-size: 12px;
-  line-height: 1.4;
-  color: #0f172a;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.llm-chat-input-row {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.llm-chat-input {
-  width: 100%;
-  box-sizing: border-box;
+  margin: 0;
+  padding: 10px 12px;
   border: 1px solid #e6e6e6;
   border-radius: 8px;
-  padding: 8px 10px;
+  background: #fafafa;
   font-size: 12px;
-  line-height: 1.4;
-  resize: vertical;
-  background: #fff;
+  line-height: 1.5;
+  color: #0f172a;
   font-family: inherit;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 
-.llm-chat-actions {
+.global-prompt-body::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+.global-prompt-footer {
   display: flex;
   justify-content: flex-end;
-  gap: 8px;
+  flex-shrink: 0;
+}
+
+.global-prompt-apply {
+  min-width: 88px;
 }
 
 .map-box-hint {

@@ -141,6 +141,23 @@ def _get_experiment_data_dir() -> str:
     return os.path.abspath(_experiment_data_dir)
 
 
+def _experiment_json_session_filter_match(filter_id: str, sess: Dict[str, Any]) -> bool:
+    """
+    前端 sessionId 与实验 JSON 中 session_id 对齐。
+    单会话扁平 JSON 常省略根级 session_id，此时前端 loadAllRounds 使用 'default'；
+    若仍用「filter 非空则必须字符串相等」会误跳过整条会话，导致落盘无改动。
+    """
+    fid = (filter_id or "").strip()
+    if not fid:
+        return True
+    sid = str(sess.get("session_id") or "").strip()
+    if sid == fid:
+        return True
+    if fid.lower() == "default" and not sid:
+        return True
+    return False
+
+
 def _get_frontend_public_dir() -> str:
     """
     返回 mapfront/public（仅作 fork/旧文件兼容查找，新实验请放在 experiment_data）。
@@ -159,10 +176,32 @@ def _parse_experiment_ts(path_str: str):
     return m.group(1) + m.group(2)
 
 
+def _read_experiment_root_goal(abs_path: str) -> str:
+    """从实验 JSON 读取 root_goal（batch 取 sessions[0]；否则顶层），供左栏列表展示。"""
+    try:
+        with open(abs_path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    except Exception:
+        return ""
+    if not isinstance(doc, dict):
+        return ""
+    sessions = doc.get("sessions")
+    if isinstance(sessions, list) and sessions:
+        s0 = sessions[0]
+        if isinstance(s0, dict):
+            g = s0.get("root_goal") or s0.get("rootGoal")
+            out = str(g or "").strip()
+            if out:
+                return out
+    g = doc.get("root_goal") or doc.get("rootGoal")
+    return str(g or "").strip()
+
+
 @app.get("/api/experiment-files")
 async def list_experiment_files():
     """
-    返回 experiment_data 目录下所有 experiment*.json（递归），相对该目录的路径，使用 / 分隔。
+    返回 experiment_data 下所有 experiment*.json（递归），相对该目录的路径，使用 / 分隔。
+    同时返回 root_goal_by_path：各文件内 root_goal（batch 格式取 sessions[0]），供左栏下拉展示题干。
     前端请用 `GET /experiment-data/<相对路径>` 读取（开发环境经 vue 代理到本服务）。
     """
     exp_dir = _get_experiment_data_dir()
@@ -190,9 +229,25 @@ async def list_experiment_files():
         return (0, ts) if ts else (1, p)
 
     files.sort(key=sort_key, reverse=True)
+
+    root_goal_by_path: Dict[str, str] = {}
+    try:
+        exp_root = Path(exp_dir).resolve()
+        for rel in files:
+            try:
+                abs_path = (exp_root / rel).resolve()
+                abs_path.relative_to(exp_root)
+            except (ValueError, OSError):
+                continue
+            root_goal_by_path[rel] = _read_experiment_root_goal(str(abs_path))
+    except Exception as e:
+        root_goal_by_path = {}
+        print(f"⚠️ experiment-files root_goal scan: {e}")
+
     return {
         "experiment_data_dir": exp_dir,
         "files": files,
+        "root_goal_by_path": root_goal_by_path,
     }
 
 
@@ -431,6 +486,76 @@ async def rag_neighbors_from_centroid(payload: Dict[str, Any]):
     return {"ok": True, "rag_results": rows, "found": len(rows), "collection_name_used": collection_name}
 
 
+@app.post("/api/rag-get-chunks-by-ids")
+async def rag_get_chunks_by_ids(payload: Dict[str, Any]):
+    """
+    User Operations（rerank-before）：仅知 chunk id、且该 id 不在当前缩略图集合中时，
+    从向量库按 id get 并格式化为与 rag_results[] 同构，供 open-point-detail 展示正文。
+    """
+    collection_name = str(payload.get("collection_name") or "").strip()
+    exp_path = str(
+        payload.get("experiment_source_path")
+        or payload.get("experiment_file")
+        or payload.get("source_path")
+        or ""
+    ).strip()
+    exp_rn = payload.get("round_number")
+    if exp_path and exp_rn is not None:
+        resolved_cn = _collection_name_from_experiment_json_round(exp_path, exp_rn)
+        if resolved_cn:
+            collection_name = resolved_cn
+    if not collection_name:
+        raise HTTPException(
+            status_code=400,
+            detail="missing collection_name (provide collection_name or experiment_source_path+round_number)",
+        )
+    raw_ids = payload.get("chunk_ids") or payload.get("ids")
+    if not isinstance(raw_ids, list) or len(raw_ids) == 0:
+        raise HTTPException(status_code=400, detail="chunk_ids must be a non-empty list")
+
+    norm_ids: List[str] = []
+    seen: set = set()
+    for x in raw_ids:
+        s = str(x or "").strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        norm_ids.append(s)
+        if len(norm_ids) >= 80:
+            break
+
+    try:
+        service = await get_rag_service(collection_name=collection_name, multimodal_collection_name=None)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"rag service: {e}") from e
+
+    if service.raw_collection is None:
+        raise HTTPException(status_code=503, detail=f"collection not available: {collection_name}")
+
+    items = await service.get_chunks_by_ids(norm_ids)
+    source_tool = "UserOps(RerankBefore)"
+    source_args: Dict[str, Any] = {
+        "chunk_ids": norm_ids,
+        "collection_name": collection_name,
+    }
+    rag_by_id: Dict[str, Any] = {}
+    missing: List[str] = []
+    for rid, it in zip(norm_ids, items):
+        if it:
+            rag_by_id[rid] = _user_ops_centroid_item_to_rag_result_row(
+                it, source_tool=source_tool, source_args=source_args
+            )
+        else:
+            missing.append(rid)
+    return {
+        "ok": True,
+        "rag_by_id": rag_by_id,
+        "missing_ids": missing,
+        "requested_ids": norm_ids,
+        "collection_name_used": collection_name,
+    }
+
+
 @app.post("/api/experiment-rag-actions-batch")
 async def update_experiment_rag_actions_batch(payload: Dict[str, Any]):
     """
@@ -591,7 +716,7 @@ async def update_experiment_rag_actions_batch(payload: Dict[str, Any]):
             now_ts = op_item.get("timestamp") or datetime.datetime.now().isoformat(timespec="seconds")
 
             for sess in _iter_session_docs(doc):
-                if sid_op and str(sess.get("session_id") or "").strip() != sid_op:
+                if not _experiment_json_session_filter_match(sid_op, sess):
                     continue
                 for it in sess.get("iterations") or []:
                     try:
@@ -657,7 +782,7 @@ async def update_experiment_rag_actions_batch(payload: Dict[str, Any]):
             now_ts = op_item.get("timestamp") or datetime.datetime.now().isoformat(timespec="seconds")
 
             for sess in _iter_session_docs(doc):
-                if sid_op and str(sess.get("session_id") or "").strip() != sid_op:
+                if not _experiment_json_session_filter_match(sid_op, sess):
                     continue
 
                 target_qr: Any = None
@@ -727,7 +852,7 @@ async def update_experiment_rag_actions_batch(payload: Dict[str, Any]):
             continue
 
         for sess in _iter_session_docs(doc):
-            if session_id and str(sess.get("session_id") or "").strip() != session_id:
+            if not _experiment_json_session_filter_match(session_id, sess):
                 continue
 
             target: Any = None
@@ -1015,7 +1140,7 @@ async def update_experiment_rag_action(payload: Dict[str, Any]):
     matched = False
     now = datetime.datetime.now().isoformat(timespec="seconds")
     for sess in _iter_session_docs(doc):
-        if session_id and str(sess.get("session_id") or "").strip() != session_id:
+        if not _experiment_json_session_filter_match(session_id, sess):
             continue
         for it in sess.get("iterations") or []:
             if round_number is not None and int(it.get("round_number", -999999)) != round_number:
@@ -1112,7 +1237,7 @@ async def api_generate_interactive_report(payload: Dict[str, Any], background_ta
     target_session = None
     target_idx = -1
     for i, sess in enumerate(sessions):
-        if not session_id or str(sess.get("session_id") or "") == session_id:
+        if isinstance(sess, dict) and _experiment_json_session_filter_match(session_id, sess):
             target_session = sess
             target_idx = i
             break
@@ -1151,6 +1276,123 @@ async def api_generate_interactive_report(payload: Dict[str, Any], background_ta
 
     background_tasks.add_task(process_report)
     return {"ok": True, "message": "Generation started in background"}
+
+
+@app.post("/api/rewrite-interactive-report-section")
+async def api_rewrite_interactive_report_section(payload: Dict[str, Any]):
+    """按当前 Interactive Report 版块内证据重写一篇 hypothesis 小节，保存 JSON 并广播 experiment_result。"""
+    source_rel = str(payload.get("source_path") or "").strip()
+    if not source_rel:
+        raise HTTPException(status_code=400, detail="missing source_path")
+
+    dest_path = _ensure_fork_experiment_save_path(source_rel)
+    if not dest_path:
+        dest_path = _resolve_fork_source_abs(source_rel)
+        if not dest_path:
+            raise HTTPException(status_code=404, detail="source experiment not found")
+
+    session_id = str(payload.get("session_id") or "").strip()
+
+    try:
+        section_index = int(payload.get("section_index"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="invalid section_index")
+
+    subsection_title = str(payload.get("subsection_title") or "").strip()
+    evidence = payload.get("evidence")
+    if not isinstance(evidence, list) or len(evidence) == 0:
+        raise HTTPException(status_code=400, detail="evidence must be a non-empty list of {id, text}")
+
+    try:
+        with open(dest_path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"read failed: {e}")
+
+    from engine_multi_agent import rewrite_interactive_report_hypothesis_section
+    from protocols import ExperimentResult
+
+    is_batch = isinstance(doc, dict) and "sessions" in doc
+    sessions = doc.get("sessions", []) if is_batch else [doc]
+
+    target_session = None
+    target_idx = -1
+    for i, sess in enumerate(sessions):
+        if isinstance(sess, dict) and _experiment_json_session_filter_match(session_id, sess):
+            target_session = sess
+            target_idx = i
+            break
+
+    if not target_session:
+        raise HTTPException(status_code=404, detail="session not found")
+
+    try:
+        exp_model = ExperimentResult.model_validate(target_session)
+        exp_model = await rewrite_interactive_report_hypothesis_section(
+            exp_model,
+            section_index,
+            subsection_title,
+            evidence,
+        )
+        updated_sess = exp_model.model_dump(mode="json")
+        if is_batch:
+            doc["sessions"][target_idx] = updated_sess
+        else:
+            doc.update(updated_sess)
+        with open(dest_path, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+        print(f"✅ Interactive report section {section_index} rewritten: {dest_path}")
+        if manager:
+            await manager.broadcast_experiment_result(
+                exp_model,
+                session_id=exp_model.session_id,
+                batch_id=doc.get("batch_id") if is_batch else None,
+                follow_up=False,
+            )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        print(f"❌ rewrite-interactive-report-section: {e}")
+        import traceback
+
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+    new_text = ""
+    try:
+        secs = exp_model.hypothesis.sections if exp_model.hypothesis else []
+        if 0 <= section_index < len(secs):
+            new_text = secs[section_index].response or ""
+    except Exception:
+        pass
+    return {"ok": True, "response": new_text, "section_index": section_index}
+
+
+@app.post("/api/rewrite-interactive-report-manual-section")
+async def api_rewrite_interactive_report_manual_section(payload: Dict[str, Any]):
+    """
+    手动新建的 report 版块：根据小标题与拖入证据调用 LLM 生成正文，不落盘、不写 hypothesis。
+    Body: { "subsection_title": str, "evidence": [ {"id", "text"}, ... ] }
+    """
+    subsection_title = str(payload.get("subsection_title") or "").strip()
+    evidence = payload.get("evidence")
+    if not isinstance(evidence, list) or len(evidence) == 0:
+        raise HTTPException(status_code=400, detail="evidence must be a non-empty list of {id, text}")
+
+    try:
+        from engine_multi_agent import generate_interactive_report_manual_section_text
+
+        text = await generate_interactive_report_manual_section_text(subsection_title, evidence)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        print(f"❌ rewrite-interactive-report-manual-section: {e}")
+        import traceback
+
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+    return {"ok": True, "response": text or ""}
 
 
 def _fork_dest_basename(source_rel: str) -> Optional[str]:
@@ -1239,18 +1481,46 @@ def _collection_name_from_experiment_json_round(source_rel: str, round_number: A
     return None
 
 
+def _abs_path_under_experiment_data_dir(file_abs: str) -> bool:
+    """是否为 experiment_data 目录（含子目录）下的绝对路径。"""
+    try:
+        root = Path(_get_experiment_data_dir()).resolve()
+        Path(os.path.abspath(file_abs)).resolve().relative_to(root)
+        return True
+    except (ValueError, OSError):
+        return False
+
+
 def _ensure_fork_experiment_save_path(source_rel: str) -> Optional[str]:
     """
     将源文件复制到 experiment_data/<stem>_user2.json（若目标尚不存在），后续追问/新开会话均合并写入该文件。
+    若当前打开的路径本身已是 *_user2.json，且解析到的实体文件位于 experiment_data 下（含子目录），
+    则直接对该路径读写，避免始终落到根目录同名文件而写错副本。
     找不到源文件时返回 None，由调用方回退到默认 SESSION_EXPERIMENT_JSON。
     """
+    rel = (source_rel or "").strip().replace("\\", "/")
     dest_bn = _fork_dest_basename(source_rel)
     if not dest_bn:
         return None
-    dest = os.path.abspath(os.path.join(_experiment_data_dir, dest_bn))
-    if os.path.isfile(dest):
-        return dest
-    src = _resolve_fork_source_abs(source_rel)
+    dest_flat = os.path.abspath(os.path.join(_experiment_data_dir, dest_bn))
+    bn_src = os.path.basename(rel)
+    stem_src, ext_src = os.path.splitext(bn_src)
+    opened_is_user2 = (
+        ext_src.lower() == ".json"
+        and stem_src.lower().endswith("_user2")
+        and bool(re.match(r"^experiment.+\.json$", bn_src, re.I))
+    )
+
+    if opened_is_user2:
+        resolved = _resolve_fork_source_abs(rel)
+        if resolved:
+            ap = os.path.abspath(resolved)
+            if os.path.isfile(ap) and _abs_path_under_experiment_data_dir(ap):
+                return ap
+
+    if os.path.isfile(dest_flat):
+        return dest_flat
+    src = _resolve_fork_source_abs(rel)
     if not src:
         try:
             print(f"⚠️ [Server] fork_experiment_source 未找到文件: {source_rel!r}，回退默认保存路径")
@@ -1258,15 +1528,15 @@ def _ensure_fork_experiment_save_path(source_rel: str) -> Optional[str]:
             pass
         return None
     try:
-        shutil.copy2(src, dest)
-        print(f"📋 [Server] 本地实验 fork 已就绪，保存至: {dest}")
+        shutil.copy2(src, dest_flat)
+        print(f"📋 [Server] 本地实验 fork 已就绪，保存至: {dest_flat}")
     except Exception as e:
         try:
             print(f"❌ [Server] 复制 fork 实验文件失败: {e}")
         except Exception:
             pass
         return None
-    return dest
+    return dest_flat
 
 
 def _experiment_save_path_for_ws(ws_data: Dict[str, Any]) -> str:

@@ -11,6 +11,8 @@ const store = createStore({
     interactiveReportSections: [],
     /** Text view 点击 [chunk] 引用时：{ id, ts }，由 EnhancedRiverChart watch 后平移画布并红框高亮 */
     interactiveReportCitationFocus: null,
+    /** Interactive Report：高亮 rivers 上与 assigned_plan_ids 对应的策略格，{ sectionId, planIds } */
+    interactiveReportPlanLocate: null,
   },
   getters: {
     // 从完整路径中提取相对路径
@@ -58,9 +60,24 @@ const store = createStore({
     setExperimentSourceFile(state, file) {
       state.experimentSourceFile = file;
     },
-    addInteractiveReportSection(state, { title, text }) {
+    addInteractiveReportSection(state, payload) {
+      const { title, text, hypothesisSectionIndex, assignedPlanIds } = payload || {};
       const id = `ir-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      state.interactiveReportSections.push({ id, title: title || '未命名版块', text: text || '', showText: !!text, items: [] });
+      const rawPlans = assignedPlanIds;
+      const sec = {
+        id,
+        title: title || '未命名版块',
+        text: text || '',
+        showText: !!text,
+        items: [],
+        assignedPlanIds: Array.isArray(rawPlans)
+          ? [...new Set(rawPlans.map((x) => String(x || '').trim()).filter(Boolean))]
+          : [],
+      };
+      if (Number.isInteger(hypothesisSectionIndex) && hypothesisSectionIndex >= 0) {
+        sec.hypothesisSectionIndex = hypothesisSectionIndex;
+      }
+      state.interactiveReportSections.push(sec);
     },
     toggleInteractiveReportSectionText(state, sectionId) {
       const sec = state.interactiveReportSections.find(s => s.id === sectionId);
@@ -89,11 +106,39 @@ const store = createStore({
       if (!sec) return;
       sec.items = sec.items.filter(i => i && i.id !== itemId);
     },
+    replaceInteractiveReportSectionItems(state, { sectionId, items }) {
+      const sec = state.interactiveReportSections.find((s) => s.id === sectionId);
+      if (!sec) return;
+      sec.items = Array.isArray(items) ? items : [];
+    },
     removeInteractiveReportSection(state, sectionId) {
       state.interactiveReportSections = state.interactiveReportSections.filter(s => s.id !== sectionId);
+      const loc = state.interactiveReportPlanLocate;
+      if (loc && loc.sectionId === sectionId) {
+        state.interactiveReportPlanLocate = null;
+      }
     },
     clearInteractiveReport(state) {
       state.interactiveReportSections = [];
+      state.interactiveReportPlanLocate = null;
+    },
+    toggleInteractiveReportPlanLocate(state, { sectionId, planIds }) {
+      const cur = state.interactiveReportPlanLocate;
+      const nextIds = Array.isArray(planIds)
+        ? [...new Set(planIds.map((x) => String(x || '').trim()).filter(Boolean))]
+        : [];
+      if (!sectionId || !nextIds.length) {
+        state.interactiveReportPlanLocate = null;
+        return;
+      }
+      if (cur && cur.sectionId === sectionId) {
+        state.interactiveReportPlanLocate = null;
+        return;
+      }
+      state.interactiveReportPlanLocate = { sectionId, planIds: nextIds };
+    },
+    clearInteractiveReportPlanLocate(state) {
+      state.interactiveReportPlanLocate = null;
     },
     setInteractiveReportCitationFocus(state, evidenceId) {
       const id = String(evidenceId || '').trim();

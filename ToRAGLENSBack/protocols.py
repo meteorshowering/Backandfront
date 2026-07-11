@@ -3,7 +3,7 @@
 【长期价值】核心长期维护；协议变更需同步前端与序列化逻辑。
 """
 from typing import List, Dict, Any, Optional, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 import json
 
 # ==============================================================================
@@ -26,12 +26,21 @@ class NodeSearchRecord(BaseModel):
 # 2. 评估结果单元
 # ==============================================================================
 class ItemEvaluation(BaseModel):
-    target_evidence_id: str     
-    branch_action: str          # "GROW", "PRUNE", "KEEP"
-    extracted_insight: str      
-    scores: Dict[str, int]      
-    reason: str = ""
-    suggested_keywords: List[str] = Field(default_factory=list)  
+    """
+    单条证据的评估结果。旧版 / 用户 fork 的 JSON 可能只有 branch_action、user_action 等片段，
+    缺省字段用空值默认，以便 ExperimentResult.model_validate 仍能加载。
+    """
+    model_config = ConfigDict(extra="ignore")
+
+    # NOTE: 旧版 / 用户 fork 的 JSON 可能只包含部分字段；这里全部给默认值，确保 model_validate 可通过。
+    target_evidence_id: str = Field(default="")
+    branch_action: str = Field(default="UNKNOWN")  # "GROW", "PRUNE", "KEEP"
+    extracted_insight: str = Field(default="")
+    scores: Dict[str, int] = Field(default_factory=dict)
+    reason: str = Field(default="")
+    suggested_keywords: List[str] = Field(default_factory=list)
+    # 前端「point」等用户侧标记；旧数据可能仅有此项 + branch_action
+    user_action: Optional[str] = None
 
 # ==============================================================================
 # 3. 全局状态：科研树 (Research Graph)

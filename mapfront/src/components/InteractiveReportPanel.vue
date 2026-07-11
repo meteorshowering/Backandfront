@@ -1,10 +1,10 @@
 <template>
   <div class="ir-panel">
     <div class="ir-panel-head">
-      <span class="ir-panel-title">Interactive Report</span>
+      <span class="ir-panel-title panel-view-title">Context Summarization View</span>
       <div style="display: flex; gap: 8px;">
         <button type="button" class="ir-btn-action" @click="generateReport" :disabled="isGenerating">
-          {{ isGenerating ? 'generating...' : 'generate report (LLM)' }}
+          {{ isGenerating ? 'generating...' : 'generate report' }}
         </button>
         <button type="button" class="ir-btn-clear" @click="clearAll" :disabled="sections.length === 0">
           clear
@@ -30,6 +30,22 @@
           <div class="ir-view-toolbar" @mousedown.stop>
             <button
               type="button"
+              class="ir-circle-btn ir-circle-btn--ghost ir-circle-btn--locate"
+              :class="{ 'ir-circle-btn--locate-on': isPlanLocateActive(section) }"
+              title="在策略网格中高亮本段 hypothesis 的 assigned_plan_ids 对应策略格（再点取消）"
+              aria-label="定位策略格"
+              :disabled="!(section.assignedPlanIds && section.assignedPlanIds.length)"
+              @click.stop="togglePlanLocate(section)"
+            >
+              <svg class="ir-circle-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5S10.62 6.5 12 6.5s2.5 1.12 2.5 2.5S13.38 11.5 12 11.5z"
+                />
+              </svg>
+            </button>
+            <button
+              type="button"
               class="ir-circle-btn ir-circle-btn--pt"
               :title="section.showText ? '当前：文本视图，点击查看要点视图' : '当前：要点视图，点击查看文本视图'"
               @click.stop="toggleText(section.id)"
@@ -39,9 +55,10 @@
             <button
               type="button"
               class="ir-circle-btn ir-circle-btn--ghost"
-              title="重置（即将推出）"
-              aria-label="重置"
-              @click.prevent.stop
+              :title="rewriteTitle(section)"
+              aria-label="段落重写（LLM）"
+              :disabled="!rewriteEnabled(section) || rewritingSectionId === section.id"
+              @click.stop="rewriteParagraph(section)"
             >
               <svg class="ir-circle-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path
@@ -169,6 +186,10 @@
 import { computed, nextTick, ref } from 'vue';
 import { useStore } from 'vuex';
 import ItemDetail from './ItemDetail.vue';
+import {
+  rebuildInteractiveReportItemsFromResponse,
+  resolveInteractiveReportRewriteItems,
+} from '../utils/interactiveReportCitationRebuild';
 
 const store = useStore();
 
@@ -205,10 +226,10 @@ function normalizeEvidenceId(raw) {
   return s;
 }
 
-/** 括号内引用串：按英文/中文分号切段（与后端 [chunk_a; chunk_b] 一致） */
+/** 括号内引用串：`;`、`；`、`,`、`，` 切段（与中英文列表一致） */
 function splitCitationInnerTokens(inner) {
   return String(inner ?? '')
-    .split(/[;\uff1b]/)
+    .split(/[;,\uff1b\uff0c]/)
     .map((t) => t.trim())
     .filter(Boolean);
 }
@@ -225,7 +246,7 @@ function buildEvidenceIdResolver(section) {
 }
 
 /**
- * 按 [ ... ] 切段；括号内按 ; 分割为多个引用 token。
+ * 按 [ ... ] 切段；括号内按 `;`、`；`、`,`、`，` 分割为多个引用 token。
  * 仅当 token 能对应 section.items 中某条时为可点击链接。
  */
 function parseSectionCitations(section) {
@@ -268,6 +289,171 @@ function onCitationJump(canonicalId) {
 const showPointDetailModal = ref(false);
 const selectedPointDetail = ref(null);
 const isGenerating = ref(false);
+/** 环形「重写」按钮加载态（按版块 id） */
+const rewritingSectionId = ref(null);
+
+/** 是否为「generate report」同步的 hypothesis 小节（可写回 JSON） */
+function isHypothesisLinkedSection(section) {
+  return Number.isFinite(section?.hypothesisSectionIndex) && section.hypothesisSectionIndex >= 0;
+}
+
+function experimentRewriteReady() {
+  return !!(String(store.state.experimentSourceFile || '').trim() && store.state.experimentResult);
+}
+
+function resolveRewriteItems(section) {
+  const iterations = store.state.experimentResult?.iterations || [];
+  return resolveInteractiveReportRewriteItems(store.getters, section, iterations, null);
+}
+
+function rewriteEnabled(section) {
+  if (!resolveRewriteItems(section).length) return false;
+  if (isHypothesisLinkedSection(section)) {
+    return experimentRewriteReady();
+  }
+  return true;
+}
+
+function rewriteTitle(section) {
+  if (!resolveRewriteItems(section).length) {
+    return '本段需有 [证据id] 引用、已拖入要点，或 generate report 分配的 assigned_plan_ids 对应策略结果';
+  }
+  if (isHypothesisLinkedSection(section)) {
+    if (!experimentRewriteReady()) {
+      return '请先在左侧选择实验 JSON（或等实验跑完落盘）后再重写段落（将写回 hypothesis）';
+    }
+  }
+  if (rewritingSectionId.value === section.id) {
+    return '正在生成…';
+  }
+  if (isHypothesisLinkedSection(section)) {
+    return '用大模型根据当前版块标题与要点证据重新生成段落正文，并写回实验 JSON';
+  }
+  return '用大模型根据当前小标题与拖入的证据生成段落正文（仅更新本面板，不写 JSON）';
+}
+
+async function rewriteParagraph(section) {
+  if (!rewriteEnabled(section)) {
+    window.alert(rewriteTitle(section));
+    return;
+  }
+  const resolvedItems = resolveRewriteItems(section);
+  if (resolvedItems.length && !(section.items && section.items.length)) {
+    store.commit('replaceInteractiveReportSectionItems', {
+      sectionId: section.id,
+      items: resolvedItems,
+    });
+  }
+  const evidence = resolvedItems
+    .map((item) => ({
+      id: item.id,
+      text: String(item.text_content ?? item.title ?? '').trim(),
+    }))
+    .filter((e) => e.id);
+  if (!evidence.length) {
+    window.alert('要点中缺少有效证据 id，无法生成。');
+    return;
+  }
+
+  const subsectionTitle = String(section.title || '').trim();
+  const linked = isHypothesisLinkedSection(section);
+
+  rewritingSectionId.value = section.id;
+  try {
+    let newText = '';
+    if (linked) {
+      const sourcePath = store.state.experimentSourceFile;
+      const sessionId = store.state.experimentResult?.session_id || '';
+      const res = await fetch('/api/rewrite-interactive-report-section', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source_path: sourcePath,
+          session_id: sessionId,
+          section_index: section.hypothesisSectionIndex,
+          subsection_title: subsectionTitle,
+          evidence,
+        }),
+      });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        /* ignore */
+      }
+      if (!res.ok) {
+        const d = data && data.detail;
+        const detail =
+          typeof d === 'string'
+            ? d
+            : Array.isArray(d) && d[0]?.msg
+              ? d[0].msg
+              : res.statusText;
+        throw new Error(detail || `HTTP ${res.status}`);
+      }
+      newText = typeof data.response === 'string' ? data.response : '';
+
+      const erBefore = store.state.experimentResult;
+      const idx = section.hypothesisSectionIndex;
+      if (
+        erBefore?.hypothesis?.sections &&
+        typeof idx === 'number' &&
+        idx >= 0 &&
+        idx < erBefore.hypothesis.sections.length
+      ) {
+        const stepTitle = subsectionTitle;
+        store.commit('setExperimentResult', {
+          ...erBefore,
+          hypothesis: {
+            ...erBefore.hypothesis,
+            sections: erBefore.hypothesis.sections.map((s, i) =>
+              i === idx ? { ...s, step_name: stepTitle || s.step_name, response: newText } : s,
+            ),
+          },
+        });
+      }
+    } else {
+      const res = await fetch('/api/rewrite-interactive-report-manual-section', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subsection_title: subsectionTitle,
+          evidence,
+        }),
+      });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        /* ignore */
+      }
+      if (!res.ok) {
+        const d = data && data.detail;
+        const detail =
+          typeof d === 'string'
+            ? d
+            : Array.isArray(d) && d[0]?.msg
+              ? d[0].msg
+              : res.statusText;
+        throw new Error(detail || `HTTP ${res.status}`);
+      }
+      newText = typeof data.response === 'string' ? data.response : '';
+    }
+
+    store.commit('updateInteractiveReportSectionText', { sectionId: section.id, text: newText });
+
+    const er = store.state.experimentResult;
+    const iterations = er?.iterations || [];
+    const newItems = rebuildInteractiveReportItemsFromResponse(store.getters, newText, iterations, null);
+    store.commit('replaceInteractiveReportSectionItems', { sectionId: section.id, items: newItems });
+    textEditingSectionId.value = null;
+  } catch (err) {
+    console.error('rewrite interactive report section:', err);
+    window.alert(`段落生成失败：${err.message || err}`);
+  } finally {
+    rewritingSectionId.value = null;
+  }
+}
 
 const generateReport = async () => {
   const sourcePath = store.state.experimentSourceFile;
@@ -308,6 +494,21 @@ const closePointDetailModal = () => {
 };
 
 const sections = computed(() => store.state.interactiveReportSections || []);
+
+const irPlanLocate = computed(() => store.state.interactiveReportPlanLocate);
+
+function isPlanLocateActive(section) {
+  return irPlanLocate.value?.sectionId === section.id;
+}
+
+function togglePlanLocate(section) {
+  const planIds = section.assignedPlanIds;
+  if (!planIds?.length) return;
+  store.commit('toggleInteractiveReportPlanLocate', {
+    sectionId: section.id,
+    planIds,
+  });
+}
 
 const promptAddSection = () => {
   const title = window.prompt('请输入该版块的小主题标题：', '');
@@ -396,9 +597,7 @@ const displayLabel = (item) => {
 }
 
 .ir-panel-title {
-  font-weight: 700;
-  font-size: 15px;
-  color: #0c4a6e;
+  flex: 0 0 auto;
 }
 
 .ir-panel-hint {
@@ -499,13 +698,13 @@ const displayLabel = (item) => {
 .ir-view-toolbar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
 .ir-circle-btn {
-  width: 32px;
-  height: 32px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   border-radius: 50%;
   display: inline-flex;
@@ -524,7 +723,7 @@ const displayLabel = (item) => {
   border: 1px solid #7dd3fc;
   background: #e0f2fe;
   color: #0369a1;
-  font-size: 13px;
+  font-size: 11px;
   font-weight: 800;
   letter-spacing: -0.02em;
 }
@@ -553,9 +752,20 @@ const displayLabel = (item) => {
   background: #fef2f2;
 }
 
+.ir-circle-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ir-circle-btn--locate-on {
+  border-color: #38bdf8;
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
 .ir-circle-icon {
-  width: 17px;
-  height: 17px;
+  width: 14px;
+  height: 14px;
   display: block;
 }
 

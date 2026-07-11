@@ -1153,6 +1153,77 @@ class RAGService:
 
         return await asyncio.to_thread(_sync_centroid_and_query)
 
+    def _wrap_chroma_get_for_format(self, got: Dict[str, Any]) -> Dict[str, Any]:
+        """Chroma collection.get 返回扁平 ids/metadatas/documents，转为 _format_results 需要的嵌套形状。"""
+        if not got or not got.get("ids"):
+            return {}
+        id_list = list(got.get("ids") or [])
+        metas = got.get("metadatas")
+        docs = got.get("documents")
+        if metas is None:
+            metas = [{}] * len(id_list)
+        if not isinstance(metas, list):
+            metas = [metas]
+        if docs is None:
+            docs = [""] * len(id_list)
+        if not isinstance(docs, list):
+            docs = [docs]
+        while len(metas) < len(id_list):
+            metas.append({})
+        while len(docs) < len(id_list):
+            docs.append("")
+        metas = metas[: len(id_list)]
+        docs = docs[: len(id_list)]
+        return {
+            "ids": [id_list],
+            "metadatas": [metas],
+            "documents": [docs],
+            "distances": [[None] * len(id_list)],
+        }
+
+    async def get_chunks_by_ids(
+        self, requested_ids: List[str]
+    ) -> List[Optional[Dict[str, Any]]]:
+        """
+        按 chunk id 从当前 raw_collection 批量取回文档与 metadata，并走 _format_results。
+        返回值与 requested_ids 等长，对应位置找不到则为 None。
+
+        注意：勿对每条 id 并发调用 collection.get。Chroma 1.5.x 在遥测批处理上存在多线程竞态，
+        会抛出 KeyError（消息形如 '<uuid>CollectionGetEvent0'），见 chroma-core/chroma#6512。
+        此处改为单次批量 get，在同一线程内完成。
+        """
+        if not self.initialized:
+            await self.initialize()
+        if not self.raw_collection:
+            return [None] * len(requested_ids or [])
+        ids_in = [str(x).strip() for x in (requested_ids or []) if str(x or "").strip()]
+        if not ids_in:
+            return []
+
+        def _sync_batch():
+            try:
+                return self.raw_collection.get(
+                    ids=ids_in,
+                    include=["metadatas", "documents"],
+                )
+            except Exception as e:
+                print(f"❌ get_chunks_by_ids batch n={len(ids_in)}: {e}")
+                return None
+
+        got = await asyncio.to_thread(_sync_batch)
+        if not got or not got.get("ids"):
+            return [None] * len(ids_in)
+        wrapped = self._wrap_chroma_get_for_format(got)
+        if not wrapped:
+            return [None] * len(ids_in)
+        rows = self._format_results(wrapped, is_semantic=False) or []
+        by_id = {}
+        for r in rows:
+            rid = str(r.get("id") or "").strip()
+            if rid:
+                by_id[rid] = r
+        return [by_id.get(rid) for rid in ids_in]
+
     # =========================================================================
     #  ✨ 接口 C: 多模态检索 (查多模态库)
     # =========================================================================

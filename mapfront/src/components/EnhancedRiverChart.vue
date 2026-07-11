@@ -129,6 +129,14 @@
                     @mousedown.stop
                     @click.stop="handleStrategyHeaderAction('R', card)"
                   >R</button>
+                  <button
+                    v-if="visualMergeIsHost(card.key)"
+                    type="button"
+                    class="card-circle-btn card-circle-btn-merge"
+                    title="拆分视觉合并（仅前端，不写 JSON）"
+                    @mousedown.stop
+                    @click.stop="handleStrategyHeaderAction('M', card)"
+                  >M</button>
                 </div>
               </div>
 
@@ -320,31 +328,42 @@
       </div>
     </div>
 
-    <!-- 数据点详情弹窗 -->
-    <div v-if="showPointDetailModal" class="modal" @click.self="closePointDetailModal">
-      <div class="modal-content point-detail-modal">
-        <div class="modal-header">
-          <h2>Data point details</h2>
-          <button @click="closePointDetailModal" class="close-btn">×</button>
+    <!-- 数据点详情：悬浮卡片（不遮罩），靠近点击位置，可拖动 -->
+    <div
+      v-if="showPointDetailModal"
+      ref="pointDetailFloatWrap"
+      class="point-detail-float-wrap"
+      :style="{
+        left: pointDetailFloatPos.left + 'px',
+        top: pointDetailFloatPos.top + 'px',
+      }"
+    >
+      <div ref="pointDetailFloatEl" class="point-detail-float">
+        <div
+          class="point-detail-float-header"
+          @mousedown.prevent="startPointDetailDrag"
+        >
+          <h2>Data point</h2>
+          <button type="button" @click="closePointDetailModal" class="close-btn">×</button>
         </div>
-        <div class="modal-body">
+        <div class="point-detail-float-body">
           <ItemDetail v-if="selectedPointDetail" :item="selectedPointDetail" />
           <div v-if="selectedPointContext" class="point-detail-actions-group">
-            <button 
-              type="button" 
-              class="btn-eval btn-grow" 
+            <button
+              type="button"
+              class="btn-eval btn-grow"
               :class="{ active: currentPointEvalAction === 'GROW' }"
               @click="changePointEvalAction('GROW')"
             >GROW</button>
-            <button 
-              type="button" 
-              class="btn-eval btn-keep" 
+            <button
+              type="button"
+              class="btn-eval btn-keep"
               :class="{ active: currentPointEvalAction === 'KEEP' }"
               @click="changePointEvalAction('KEEP')"
             >KEEP</button>
-            <button 
-              type="button" 
-              class="btn-eval btn-prune" 
+            <button
+              type="button"
+              class="btn-eval btn-prune"
               :class="{ active: currentPointEvalAction === 'PRUNE' }"
               @click="changePointEvalAction('PRUNE')"
             >PRUNE</button>
@@ -389,6 +408,10 @@ import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import ItemDetail from './ItemDetail.vue';
 import { buildInteractiveReportItemFromRag, patchRagMetadataWithMapPoint } from '../store/interactiveReportItem';
+import {
+  getEvidenceActionColor,
+  EVIDENCE_ACTION_HEX,
+} from '../lib/evidenceActionPalette';
 
 // 策略画布位置管理类
 class StrategyCanvas {
@@ -492,8 +515,8 @@ export default {
       selectedDataFile: '',
       experimentFiles: [],
       // 布局参数 - 重新设计更美观的布局
-      strategyWidth: 400,        // 每个策略画布的宽度
-      strategyHeight: 350,        // 每个策略画布的高度
+      strategyWidth: 480,        // 每个策略画布的宽度（略增大便于读小地图与标题）
+      strategyHeight: 420,      // 每个策略画布的高度
       strategyMargin: 20,         // 策略之间的间距
       roundMargin: 120,           // 轮次之间的间距
       /** label 列右缘 → 第一列 Round 的额外水平间距（px）；传给 riverGrid.buildGridMetrics */
@@ -528,6 +551,10 @@ export default {
       showPointDetailModal: false,
       selectedPointDetail: null,
       selectedPointContext: null,
+      /** 数据点详情悬浮卡位置（viewport 像素） */
+      pointDetailFloatPos: { left: 24, top: 80 },
+      /** @type {{ startX: number, startY: number, origLeft: number, origTop: number } | null} */
+      pointDetailDragState: null,
       pendingPointOperations: [],
       // 用户输入相关
       userQuestion: '',
@@ -591,7 +618,16 @@ export default {
       mapRagRect2d: null,
       globalMapZoomTransform: null,
       /** 全局地图 contentGroup（含 zoom transform），用于 d3.pointer 与圆点 cx/cy 同一坐标系 */
-      globalMapContentGroupNode: null
+      globalMapContentGroupNode: null,
+      /**
+       * 仅前端的策略卡「视觉合并」：不落盘 JSON。
+       * visualMergeHostMembers[hostCardKey] = [memberCardKey, ...]（member 卡不单独绘制）；
+       * visualMergeMemberHost[memberCardKey] = hostCardKey。
+       */
+      visualMergeHostMembers: {},
+      visualMergeMemberHost: {},
+      /** 视觉合并状态变更时递增，驱动 strategyCards / gridSlotCells 重算 */
+      visualMergeEpoch: 0,
     };
   },
   watch: {
@@ -616,7 +652,17 @@ export default {
         return;
       }
       this.navigateToChunk(id);
-    }
+    },
+    '$store.state.interactiveReportPlanLocate': {
+      deep: true,
+      handler(loc) {
+        const keys =
+          loc && Array.isArray(loc.planIds) && loc.planIds.length
+            ? this.strategyKeysFromAssignedPlanIds(loc.planIds)
+            : [];
+        this.syncGlobalMapHighlightForIrPlanLocate(keys);
+      },
+    },
   },
   components: {
     ItemDetail
@@ -813,7 +859,7 @@ export default {
         maxX = Math.max(maxX, rect.x + rect.width);
       });
       if (minX === Infinity) return [];
-      const btnW = 88;
+      const btnW = 200;
       const btnH = 36;
       const cx = (minX + maxX) / 2 - btnW / 2;
       return [
@@ -930,6 +976,7 @@ export default {
     },
     strategyCards() {
       if (!this.gridMetrics) return [];
+      void this.visualMergeEpoch;
       /** 单条策略：语义检索优先，否则展示 metadata 的 paper_id 等 */
       const pickStrategySearchDisplay = (q) => {
         const a = q?.orchestrator_plan?.args;
@@ -967,21 +1014,31 @@ export default {
       allRounds.forEach((round) => {
         const gck = round.__gridColKey || riverGrid.gridColumnKey(round);
         (round.query_results || []).forEach((query, queryIndex) => {
+          if (!query || !query.orchestrator_plan) return;
           if (riverGrid.isStrategySlotTombstone(query)) return;
           const rowSlot0 = riverGrid.strategyVisualRowSlot0(query, queryIndex);
           if (rowSlot0 < 0) return;
           const rect = riverGrid.getStrategyCellRect(this, this.gridMetrics, round.round_number, rowSlot0, gck);
           if (!rect) return;
           const key = this.getStrategyKey(round, queryIndex);
+          if (this.visualMergeMemberHost[key]) return;
+          // 在 computed 内读取 userdo，建立对每条 query 的深度依赖，避免仅 cardClass 读深层时漏追踪、高亮不全
+          try {
+            void JSON.stringify(query?.orchestrator_plan?.userdo ?? null);
+          } catch (e) {
+            void 0;
+          }
+          const hasUserdoHighlight = this.shouldHighlightPlanUserdo(query);
           cards.push({
             key,
+            hasUserdoHighlight,
             gridColKey: gck,
             sessionId: round._sessionId,
             roundNumber: round.round_number,
             queryIndex,
             query,
             rect,
-            title: `R${queryIndex + 1}.${round.round_number}`,
+            title: `R${rowSlot0 + 1}.${round.round_number}`,
             searchLines: collectSearchLines(query),
             subtitle: this.strategyCardSubtitleText(query, round.round_number),
             edges: this.getCardHighlightEdges(round, queryIndex),
@@ -1005,6 +1062,7 @@ export default {
     },
     gridSlotCells() {
       if (!this.gridMetrics) return [];
+      void this.visualMergeEpoch;
       const allRounds = this.getAllRounds();
       const byColKey = new Map(allRounds.map((r) => [r.__gridColKey || riverGrid.gridColumnKey(r), r]));
       const cells = [];
@@ -1026,7 +1084,9 @@ export default {
           const rect = riverGrid.getStrategyCellRect(this, this.gridMetrics, round.round_number, queryIndex, gck);
           if (!rect) continue;
           const occupied = (round.query_results || []).some((q, idx) => {
-            if (!q || riverGrid.isStrategySlotTombstone(q)) return false;
+            if (!q || !q.orchestrator_plan || riverGrid.isStrategySlotTombstone(q)) return false;
+            const sk = this.getStrategyKey(round, idx);
+            if (this.visualMergeMemberHost[sk]) return false;
             return riverGrid.strategyVisualRowSlot0(q, idx) === queryIndex;
           });
           cells.push({
@@ -1061,12 +1121,19 @@ export default {
         left: `${target.rect.left + target.rect.width / 2}px`,
         top: `${target.rect.top - 14}px`
       };
+    },
+    /** Interactive Report assigned_plan_ids → strategy-card keys（与 getStrategyKey 一致） */
+    interactiveReportHighlightedStrategyKeys() {
+      const loc = this.$store.state.interactiveReportPlanLocate;
+      if (!loc?.planIds?.length) return [];
+      return this.strategyKeysFromAssignedPlanIds(loc.planIds);
     }
   },
   methods: {
     /**
      * 右侧 User Operations：仅展示「当前点击选中的」策略卡（与 focusedStrategyKey 高亮边框同源）。
      * 无 userdo 的删除/改评记录时仍输出缩略地图与可点击数据点；有待应用改评时显示 Apply。
+     * 视觉合并宿主：rag 缩略点与 rerank 前池等为多策略 rag_results 并集；行元数据仍以宿主卡为准（不写 JSON）。
      */
     emitUserOperationsChange() {
       const fk = this.focusedStrategyKey;
@@ -1074,29 +1141,35 @@ export default {
         this.$emit('user-operations-change', []);
         return;
       }
-      const hash = fk.lastIndexOf('#');
-      if (hash <= 0) {
+      const fkStr = String(fk);
+      const hostMeta = this.parseStrategyKeyToMeta(fkStr);
+      if (!hostMeta) {
         this.$emit('user-operations-change', []);
         return;
       }
-      const gck = fk.slice(0, hash);
-      const queryIndex = Number(fk.slice(hash + 1));
-      if (!Number.isFinite(queryIndex) || queryIndex < 0) {
-        this.$emit('user-operations-change', []);
-        return;
+      const { sessionId, roundNumber, queryIndex, query } = hostMeta;
+      const sources = [];
+      const seenSk = new Set();
+      const pushSrc = (m) => {
+        if (!m || seenSk.has(m.strategyKey)) return;
+        seenSk.add(m.strategyKey);
+        sources.push(m);
+      };
+      pushSrc(hostMeta);
+      if (this.visualMergeIsHost(fkStr)) {
+        (this.visualMergeHostMembers[fkStr] || []).forEach((mk) => {
+          pushSrc(this.parseStrategyKeyToMeta(String(mk)));
+        });
       }
-      const round = this.getAllRounds().find(
-        (r) => (r && (r.__gridColKey || riverGrid.gridColumnKey(r)) === gck)
-      );
-      const query = round?.query_results?.[queryIndex];
-      if (!query || riverGrid.isStrategySlotTombstone(query)) {
-        this.$emit('user-operations-change', []);
-        return;
-      }
+      const allowedQueryIndices = new Set(sources.map((s) => s.queryIndex));
 
-      const sessionId = String(round._sessionId || '');
-      const roundNumber = Number(round.round_number);
-      const toolName = String(query?.orchestrator_plan?.tool_name || '');
+      const toolName =
+        sources.length > 1
+          ? sources
+              .map((s) => String(s.query?.orchestrator_plan?.tool_name || '').trim())
+              .filter(Boolean)
+              .join(' · ') || String(query?.orchestrator_plan?.tool_name || '')
+          : String(query?.orchestrator_plan?.tool_name || '');
       const rowKey = `${sessionId || 'default'}-${roundNumber}-${queryIndex}`;
 
       const layoutPoints = this.getCanonicalLayoutPoints() || [];
@@ -1111,27 +1184,40 @@ export default {
         if (pt.y > maxY) maxY = pt.y;
       });
 
-      /** 缩略地图内：能在全局 embedding 上找到坐标的点（右侧第一排圆点与左侧 SVG 同源） */
+      const evidenceIdCounts = {};
+      sources.forEach((src) => {
+        (src.query.rag_results || []).forEach((rag) => {
+          const resultId = rag?.retrieval_result?.id;
+          if (resultId == null || String(resultId).trim() === '') return;
+          const rid = String(resultId).trim();
+          evidenceIdCounts[rid] = (evidenceIdCounts[rid] || 0) + 1;
+        });
+      });
+
+      /** 缩略地图内：能在全局 embedding 上找到坐标的点（多策略并集时同源坐标，ctx 指向实际所属 query） */
       const thumbnailPointsMap = new Map();
-      if (Array.isArray(query.rag_results)) {
-        query.rag_results.forEach((rag) => {
+      sources.forEach((src) => {
+        if (!Array.isArray(src.query.rag_results)) return;
+        src.query.rag_results.forEach((rag) => {
           const pt = this.findLayoutPointForRetrieval(layoutPoints, rag.retrieval_result);
           if (!pt) return;
           const resultId = rag?.retrieval_result?.id;
           if (resultId == null || String(resultId).trim() === '') return;
-          const rid = String(resultId);
+          const rid = String(resultId).trim();
+          if (thumbnailPointsMap.has(rid)) return;
           const action = rag.evaluation?.branch_action || 'UNKNOWN';
           const px = maxX > minX ? ((pt.x - minX) / (maxX - minX)) * 100 : 50;
           const py = maxY > minY ? 100 - ((pt.y - minY) / (maxY - minY)) * 100 : 50;
           const ctx = {
-            sessionId,
-            roundNumber,
-            queryIndex,
-            query,
+            sessionId: src.sessionId,
+            roundNumber: src.roundNumber,
+            queryIndex: src.queryIndex,
+            query: src.query,
             rag,
           };
           const rr = rag?.retrieval_result || {};
           const isPicture = this.strategyCardResolveRagIsPicture(rr);
+          const overlapDup = (evidenceIdCounts[rid] || 0) > 1;
           thumbnailPointsMap.set(rid, {
             x: px,
             y: py,
@@ -1139,34 +1225,34 @@ export default {
             id: rid,
             ctx,
             isPicture,
+            overlapDup,
           });
         });
-      }
+      });
 
       const operationsMap = new Map();
-      const userdo = query?.orchestrator_plan?.userdo || {};
-      const deletes = userdo.delete || [];
-      const points = userdo.point || [];
-
-      deletes.forEach((op) => {
-        if (op?.target_evidence_id) {
-          operationsMap.set(String(op.target_evidence_id), {
-            type: 'delete',
-            action: 'PRUNE',
-            targetEvidenceId: op.target_evidence_id,
-            timestamp: op.timestamp || '',
-          });
-        }
-      });
-      points.forEach((op) => {
-        if (op?.target_evidence_id) {
-          operationsMap.set(String(op.target_evidence_id), {
-            type: 'point',
-            action: op.after || 'UNKNOWN',
-            targetEvidenceId: op.target_evidence_id,
-            timestamp: '',
-          });
-        }
+      sources.forEach((src) => {
+        const userdo = src.query?.orchestrator_plan?.userdo || {};
+        (userdo.delete || []).forEach((op) => {
+          if (op?.target_evidence_id) {
+            operationsMap.set(String(op.target_evidence_id), {
+              type: 'delete',
+              action: 'PRUNE',
+              targetEvidenceId: op.target_evidence_id,
+              timestamp: op.timestamp || '',
+            });
+          }
+        });
+        (userdo.point || []).forEach((op) => {
+          if (op?.target_evidence_id) {
+            operationsMap.set(String(op.target_evidence_id), {
+              type: 'point',
+              action: op.after || 'UNKNOWN',
+              targetEvidenceId: op.target_evidence_id,
+              timestamp: '',
+            });
+          }
+        });
       });
 
       let hasPending = false;
@@ -1175,7 +1261,7 @@ export default {
         if (String(pending.sessionId || '') !== String(sessionId)) return;
         if (Number(pending.roundNumber) !== roundNumber) return;
         const pqi = pending.ctx?.queryIndex;
-        if (pqi !== undefined && pqi !== null && Number(pqi) !== queryIndex) return;
+        if (pqi !== undefined && pqi !== null && !allowedQueryIndices.has(Number(pqi))) return;
 
         hasPending = true;
         operationsMap.set(String(pending.target_evidence_id), {
@@ -1193,16 +1279,19 @@ export default {
           thumbnailPointsMap.get(peid).action = pending.after;
         } else if (pending.ctx?.rag?.retrieval_result) {
           const rr0 = pending.ctx.rag.retrieval_result;
-          const h = (peid.split('').reduce((a, c) => a + c.charCodeAt(0), 0) % 70) + 15;
+          // pending 新增点（例如 centroid neighbors / rerank orphan）在 Apply 前也应使用真实 embedding 坐标，
+          // 否则 Apply 后由 rag_results -> embedding 映射会导致点在画布上“跳动”。
+          const pendingPt = this.findLayoutPointForRetrieval(layoutPoints, rr0);
           const isPicture = this.strategyCardResolveRagIsPicture(rr0);
           thumbnailPointsMap.set(peid, {
-            x: h,
-            y: 50,
+            x: pendingPt && maxX > minX ? ((pendingPt.x - minX) / (maxX - minX)) * 100 : 50,
+            y: pendingPt && maxY > minY ? 100 - ((pendingPt.y - minY) / (maxY - minY)) * 100 : 50,
             action: pending.after,
             id: peid,
             ctx: pending.ctx,
             isPicture,
             isSyntheticUserOps: true,
+            overlapDup: (evidenceIdCounts[peid] || 0) > 1,
           });
         }
       });
@@ -1216,12 +1305,36 @@ export default {
         timestamp: op.timestamp,
       }));
 
-      const userdoPointEvidenceIds = points
-        .filter((op) => op?.target_evidence_id)
-        .map((op) => String(op.target_evidence_id));
+      const userdoPointEvidenceIds = [];
+      const seenPt = new Set();
+      sources.forEach((src) => {
+        const pts = src.query?.orchestrator_plan?.userdo?.point || [];
+        pts.forEach((op) => {
+          if (!op?.target_evidence_id) return;
+          const id = String(op.target_evidence_id);
+          if (seenPt.has(id)) return;
+          seenPt.add(id);
+          userdoPointEvidenceIds.push(id);
+        });
+      });
 
       const thumbnailPoints = Array.from(thumbnailPointsMap.values());
+      const visualMergeEvidenceIds = Array.from(thumbnailPointsMap.keys());
       const collectionName = this.getCollectionNameForRound(roundNumber);
+
+      const rerankSeen = new Set();
+      const rerankBeforeIds = [];
+      sources.forEach((src) => {
+        const plan = src.query?.orchestrator_plan || {};
+        const rb = Array.isArray(plan.rerank_before_ids) ? plan.rerank_before_ids : [];
+        rb.forEach((x) => {
+          const s = String(x || '').trim();
+          if (s && !rerankSeen.has(s)) {
+            rerankSeen.add(s);
+            rerankBeforeIds.push(s);
+          }
+        });
+      });
 
       this.$emit('user-operations-change', [
         {
@@ -1240,6 +1353,9 @@ export default {
           thumbnailPoints,
           pendingByEvidenceId,
           userdoPointEvidenceIds,
+          rerankBeforeIds,
+          visualMergeEvidenceIds,
+          visualMergeSourceCount: sources.length,
         },
       ]);
     },
@@ -1392,6 +1508,15 @@ export default {
                 this.experimentResult = data.data;
               }
               console.log('[WS] 收到 experiment_result，包含 plansummary');
+              try {
+                this.$store.commit('setExperimentResult', this.experimentResult);
+                const src = String(this.forkExperimentSource || this.selectedDataFile || '').trim();
+                if (src) {
+                  this.$store.commit('setExperimentSourceFile', src.replace(/\\/g, '/'));
+                }
+              } catch (e) {
+                void e;
+              }
               this.syncPlanSummariesFromExperimentResult();
               this.syncInteractiveReportFromHypothesis(this.experimentResult);
               if (this.roundsData.length > 0 || this.completedQuestionColumns.length > 0) {
@@ -1484,11 +1609,51 @@ export default {
         roundsArray.push(round);
         roundsArray.sort((a, b) => a.round_number - b.round_number);
       }
-      if (rewriteMode && rewriteIndex != null && rewriteIndex >= 0) {
-        while (round.query_results.length <= rewriteIndex) {
-          round.query_results.push({ orchestrator_plan: null, rag_results: [] });
+      if (rewriteMode && orchestrator_plan) {
+        const gpNew = orchestrator_plan.grid_pos;
+        let idxFound = -1;
+        if (Array.isArray(gpNew) && gpNew.length >= 2) {
+          const rN = Number(gpNew[0]);
+          const cN = Number(gpNew[1]);
+          if (Number.isFinite(rN) && Number.isFinite(cN)) {
+            idxFound = round.query_results.findIndex((q) => {
+              if (!q || !q.orchestrator_plan) return false;
+              const ogp = q.orchestrator_plan.grid_pos;
+              if (!Array.isArray(ogp) || ogp.length < 2) return false;
+              return Number(ogp[0]) === rN && Number(ogp[1]) === cN;
+            });
+          }
         }
-        round.query_results.splice(rewriteIndex, 1, {
+        if (idxFound >= 0) {
+          round.query_results.splice(idxFound, 1, {
+            orchestrator_plan,
+            rag_results: []
+          });
+          return;
+        }
+        // 无同 grid 占位：绝不 pad orchestrator_plan=null（否则会按数组下标画成第 1 行空卡）
+        if (rewriteIndex != null && rewriteIndex >= 0 && rewriteIndex < round.query_results.length) {
+          round.query_results.splice(rewriteIndex, 1, {
+            orchestrator_plan,
+            rag_results: []
+          });
+          return;
+        }
+        const pendIdx = round.query_results.findIndex(
+          (q) =>
+            q &&
+            q._continue_auto_pending &&
+            q.orchestrator_plan &&
+            String(q.orchestrator_plan.tool_name || '') === 'auto_continue_pending'
+        );
+        if (pendIdx >= 0) {
+          round.query_results.splice(pendIdx, 1, {
+            orchestrator_plan,
+            rag_results: []
+          });
+          return;
+        }
+        round.query_results.push({
           orchestrator_plan,
           rag_results: []
         });
@@ -1899,6 +2064,11 @@ export default {
               pick.orchestrator_plan[snake] = inc;
             }
           });
+          const uP = pick.orchestrator_plan.userdo;
+          const uO = other.orchestrator_plan.userdo;
+          if (!this.orchestratorPlanHasSubstantiveUserdo(uP) && this.orchestratorPlanHasSubstantiveUserdo(uO)) {
+            pick.orchestrator_plan.userdo = JSON.parse(JSON.stringify(uO));
+          }
         }
         map.set(k, pick);
       });
@@ -2336,10 +2506,12 @@ export default {
       
       console.log('[syncInteractiveReport] clearing old and processing sections...', experimentData.hypothesis.sections.length);
       this.$store.commit('clearInteractiveReport');
-      experimentData.hypothesis.sections.forEach(sec => {
+      experimentData.hypothesis.sections.forEach((sec, idx) => {
         this.$store.commit('addInteractiveReportSection', { 
           title: sec.step_name, 
-          text: sec.response 
+          text: sec.response,
+          hypothesisSectionIndex: idx,
+          assignedPlanIds: Array.isArray(sec.assigned_plan_ids) ? sec.assigned_plan_ids : [],
         });
         // Try to extract chunk IDs using regex \[([^\]]+)\]
         const chunkIdRegex = /\[([^\]]+)\]/g;
@@ -2348,7 +2520,7 @@ export default {
         while ((match = chunkIdRegex.exec(sec.response)) !== null) {
           const inner = match[1] || '';
           inner
-            .split(/[;\uff1b]/)
+            .split(/[;,\uff1b\uff0c]/)
             .map((t) => t.trim())
             .filter(Boolean)
             .forEach((id) => chunkIds.push(id));
@@ -2503,6 +2675,7 @@ export default {
       if (this.dragState.active || this.panState.moved) return;
       this.focusedStrategyKey = null;
       this.hoveredStrategyKey = null;
+      this.$store.commit('clearInteractiveReportPlanLocate');
       this.drawRiverChart();
     },
 
@@ -2592,10 +2765,41 @@ export default {
         `strategy-${safe}-${card.queryIndex}`
       ];
       if ((this.focusedStrategyKey || this.hoveredStrategyKey) === card.key) classes.push('is-active');
+      if (this.interactiveReportHighlightedStrategyKeys.includes(card.key)) classes.push('is-assigned-plan-highlight');
       if (card.query?.orchestrator_plan?.tool_name === 'strategy_metadata_search') classes.push('is-metadata');
+      if (card.hasUserdoHighlight) classes.push('has-userdo');
       if (this.dragState.active && this.dragState.cardKey === card.key) classes.push('is-dragging');
       if (this.dragState.hoverTarget?.key === card.key) classes.push(`drop-${this.dragState.hoverTarget.mode}`);
       return classes;
+    },
+
+    /** orchestrator_plan.userdo 中已有任意非空记录（点操作/删除/Continue 等） */
+    orchestratorPlanHasSubstantiveUserdo(u) {
+      if (!u || typeof u !== 'object') return false;
+      return Object.keys(u).some((k) => {
+        const v = u[k];
+        if (Array.isArray(v)) return v.length > 0;
+        if (v == null) return false;
+        if (typeof v === 'string') return v.trim().length > 0;
+        if (typeof v === 'number' || typeof v === 'boolean') return true;
+        if (typeof v === 'object') return Object.keys(v).length > 0;
+        return true;
+      });
+    },
+
+    /** 单条 query：是否应为「有用户操作」高亮（兼容 userdo / UserDo） */
+    shouldHighlightPlanUserdo(query) {
+      const plan = query?.orchestrator_plan;
+      if (!plan || typeof plan !== 'object') return false;
+      const u = plan.userdo != null ? plan.userdo : plan.UserDo;
+      return this.orchestratorPlanHasSubstantiveUserdo(u);
+    },
+
+    strategyCardHasUserdo(card) {
+      if (card && Object.prototype.hasOwnProperty.call(card, 'hasUserdoHighlight')) {
+        return !!card.hasUserdoHighlight;
+      }
+      return this.shouldHighlightPlanUserdo(card?.query);
     },
 
     slotClass(slot) {
@@ -2683,6 +2887,106 @@ export default {
       return `r${roundNumber}#${queryIndex}`;
     },
 
+    visualMergeIsHost(cardKey) {
+      const k = String(cardKey || '');
+      return k && (this.visualMergeHostMembers[k] || []).length > 0;
+    },
+
+    resolveQueryByStrategyKey(cardKey) {
+      const key = String(cardKey || '');
+      const hash = key.lastIndexOf('#');
+      if (hash <= 0) return null;
+      const gck = key.slice(0, hash);
+      const qi = Number(key.slice(hash + 1));
+      if (!Number.isFinite(qi) || qi < 0) return null;
+      const round = this.getAllRounds().find(
+        (r) => (r.__gridColKey || riverGrid.gridColumnKey(r)) === gck
+      );
+      return round?.query_results?.[qi] || null;
+    },
+
+    /**
+     * 策略卡 key → round / query / 索引（供 User Operations 与视觉合并并集使用）。
+     * @returns {{ strategyKey: string, sessionId: string, roundNumber: number, queryIndex: number, round: object, query: object } | null}
+     */
+    parseStrategyKeyToMeta(strategyKey) {
+      const key = String(strategyKey || '');
+      const hash = key.lastIndexOf('#');
+      if (hash <= 0) return null;
+      const gck = key.slice(0, hash);
+      const qi = Number(key.slice(hash + 1));
+      if (!Number.isFinite(qi) || qi < 0) return null;
+      const round = this.getAllRounds().find(
+        (r) => r && (r.__gridColKey || riverGrid.gridColumnKey(r)) === gck
+      );
+      if (!round) return null;
+      const query = round.query_results?.[qi];
+      if (!query || riverGrid.isStrategySlotTombstone(query)) return null;
+      return {
+        strategyKey: key,
+        sessionId: String(round._sessionId || ''),
+        roundNumber: Number(round.round_number),
+        queryIndex: qi,
+        round,
+        query,
+      };
+    },
+
+    mergedQueryForCardMiniMap(card) {
+      const hostKey = card?.key;
+      const hostQ = card?.query;
+      if (!hostQ || !this.visualMergeIsHost(hostKey)) return hostQ;
+      const memberKeys = this.visualMergeHostMembers[hostKey] || [];
+      const rags = [...(hostQ.rag_results || [])];
+      memberKeys.forEach((mk) => {
+        const mq = this.resolveQueryByStrategyKey(mk);
+        if (!mq) return;
+        (mq.rag_results || []).forEach((r) => rags.push(r));
+      });
+      return { ...hostQ, rag_results: rags };
+    },
+
+    applyVisualStrategyMerge(hostKey, memberKey) {
+      const h = String(hostKey || '');
+      const m = String(memberKey || '');
+      if (!h || !m || h === m) return;
+      if (this.visualMergeIsHost(m)) {
+        this.splitVisualStrategyMerge(m);
+      }
+      const prevHost = this.visualMergeMemberHost[m];
+      if (prevHost && prevHost !== h) {
+        const prevArr = [...(this.visualMergeHostMembers[prevHost] || [])];
+        const ix = prevArr.indexOf(m);
+        if (ix >= 0) prevArr.splice(ix, 1);
+        const hm0 = { ...this.visualMergeHostMembers };
+        if (prevArr.length) hm0[prevHost] = prevArr;
+        else delete hm0[prevHost];
+        this.visualMergeHostMembers = hm0;
+      }
+      const mh = { ...this.visualMergeMemberHost, [m]: h };
+      this.visualMergeMemberHost = mh;
+      const hm = { ...this.visualMergeHostMembers };
+      hm[h] = [...(hm[h] || []), m];
+      this.visualMergeHostMembers = hm;
+      this.visualMergeEpoch += 1;
+      this.focusedStrategyKey = h;
+    },
+
+    splitVisualStrategyMerge(hostKey) {
+      const h = String(hostKey || '');
+      const members = this.visualMergeHostMembers[h];
+      if (!members || !members.length) return;
+      const mh = { ...this.visualMergeMemberHost };
+      members.forEach((mk) => {
+        delete mh[String(mk)];
+      });
+      this.visualMergeMemberHost = mh;
+      const hm = { ...this.visualMergeHostMembers };
+      delete hm[h];
+      this.visualMergeHostMembers = hm;
+      this.visualMergeEpoch += 1;
+    },
+
     getActiveStrategyInfo() {
       const activeKey = this.focusedStrategyKey || this.hoveredStrategyKey;
       if (!activeKey) return null;
@@ -2755,7 +3059,9 @@ export default {
       const active = this.getActiveStrategyInfo();
       if (!active) return [];
       const selfKey = this.getStrategyKey(round, queryIndex);
-      if (selfKey === active.key) return ['top', 'right', 'bottom', 'left'];
+      // 当前选中/悬停卡片：仅用 .strategy-card.is-active 的 border + shadow，不再画四边 .strategy-edge，
+      // 否则与卡片圆角边框叠在一起会像「多了一层外框」。
+      if (selfKey === active.key) return [];
       const activeRound = this.getAllRounds().find(
         (r) =>
           r.round_number === active.roundNumber &&
@@ -2775,6 +3081,7 @@ export default {
     handleCardClick(card) {
       if (this.dragState.moved) return;
       this.focusedStrategyKey = card.key;
+      this.$store.commit('clearInteractiveReportPlanLocate');
       this.highlightPlanPointsInGlobalMap(card.query);
       this.drawRiverChart();
     },
@@ -2856,11 +3163,12 @@ export default {
         const mapWidth = Math.max(80, measuredW ?? card.rect.width);
         svg.attr('width', mapWidth).attr('height', mapHeight);
         const rootG = svg.append('g');
-        if (card.query?.rag_results?.length) {
+        const qDraw = this.mergedQueryForCardMiniMap(card);
+        if (qDraw?.rag_results?.length) {
           const miniMapEvalFilter = this.strategyMiniMapEvalFilter[card.key] || null;
           this.drawStrategyMap(
             rootG,
-            card.query,
+            qDraw,
             0,
             0,
             mapWidth,
@@ -3063,6 +3371,20 @@ export default {
         } else {
           missingIds.push(pointId);
         }
+      });
+
+      const evidenceIdCounts = {};
+      (query.rag_results || []).forEach((rag) => {
+        const normEval = miniMapEvalFilter ? this.strategyCardNormalizeBranchAction(rag) : null;
+        if (miniMapEvalFilter && normEval !== miniMapEvalFilter) {
+          return;
+        }
+        if (this.hidePrunePoints) {
+          const branchAction = rag.evaluation?.branch_action || 'UNKNOWN';
+          if (branchAction === 'PRUNE') return;
+        }
+        const rid = String(rag?.retrieval_result?.id ?? '').trim();
+        if (rid) evidenceIdCounts[rid] = (evidenceIdCounts[rid] || 0) + 1;
       });
       
       if (missingIds.length > 0) {
@@ -3305,15 +3627,11 @@ export default {
       }
 
       // 绘制RAG结果点（FootprintRAG风格）
-      const colorOf = (action) => {
-        if (action === 'GROW') return '#379b61';
-        if (action === 'PRUNE') return '#dc3545';
-        if (action === 'KEEP') return '#eec316';
-        return '#9AA3AD'; // UNKNOWN
-      };
+      const colorOf = (action) => getEvidenceActionColor(action);
 
       const citationStroke = '#dc2626';
       const defaultRagStroke = 'rgba(40,50,60,0.35)';
+      const overlapStroke = '#000000';
 
       const resolveCoreFill = (action, evidenceId) => {
         if (useRerankLayer && beforeSet && afterIdSet) {
@@ -3412,6 +3730,8 @@ export default {
         const px = xRef(p.x);
         const py = yRef(p.y);
         const citationFocus = this.retrievalIdMatchesCitationFocus(rr.id);
+        const eid = String(rr.id || '').trim();
+        const overlapDup = !!eid && evidenceIdCounts[eid] > 1;
         return {
           x: tx + k * px,
           y: ty + k * py,
@@ -3422,6 +3742,7 @@ export default {
           rag: p.rag,
           coreFill: resolveCoreFill(action, rr.id),
           citationFocus,
+          overlapDup,
         };
       });
 
@@ -3443,8 +3764,8 @@ export default {
         .attr('cy', (d) => d.y)
         .attr('r', (d) => d.radius)
         .attr('fill', (d) => d.coreFill)
-        .attr('stroke', (d) => (d.citationFocus ? citationStroke : defaultRagStroke))
-        .attr('stroke-width', (d) => (d.citationFocus ? 2.2 : 0.8))
+        .attr('stroke', (d) => (d.overlapDup ? overlapStroke : d.citationFocus ? citationStroke : defaultRagStroke))
+        .attr('stroke-width', (d) => (d.overlapDup ? 2.65 : d.citationFocus ? 2.2 : 0.8))
         .attr('opacity', (d) => (d.action === 'UNKNOWN' ? 0.45 : 0.92));
 
       dotGroups
@@ -3456,8 +3777,8 @@ export default {
         .attr('width', (d) => 2 * d.radius)
         .attr('height', (d) => 2 * d.radius)
         .attr('fill', (d) => d.coreFill)
-        .attr('stroke', (d) => (d.citationFocus ? citationStroke : defaultRagStroke))
-        .attr('stroke-width', (d) => (d.citationFocus ? 2.2 : 0.8))
+        .attr('stroke', (d) => (d.overlapDup ? overlapStroke : d.citationFocus ? citationStroke : defaultRagStroke))
+        .attr('stroke-width', (d) => (d.overlapDup ? 2.65 : d.citationFocus ? 2.2 : 0.8))
         .attr('opacity', (d) => (d.action === 'UNKNOWN' ? 0.45 : 0.92));
 
       // FootprintRAG风格：事件处理
@@ -3467,8 +3788,9 @@ export default {
           const core = g.select('.rag-dot-core');
           const ring = g.select('.rag-dot-ring');
           const cite = d.citationFocus;
-          const hStroke = cite ? citationStroke : defaultRagStroke;
-          const hSw = cite ? 2.8 : 1.2;
+          const dup = d.overlapDup;
+          const hStroke = dup ? overlapStroke : cite ? citationStroke : defaultRagStroke;
+          const hSw = dup ? 3.05 : cite ? 2.8 : 1.2;
           if (d.isPicture) {
             const hr = d.radius + 2;
             core
@@ -3496,8 +3818,9 @@ export default {
           const core = g.select('.rag-dot-core');
           const ring = g.select('.rag-dot-ring');
           const cite = d.citationFocus;
-          const baseStroke = cite ? citationStroke : defaultRagStroke;
-          const baseSw = cite ? 2.2 : 0.8;
+          const dup = d.overlapDup;
+          const baseStroke = dup ? overlapStroke : cite ? citationStroke : defaultRagStroke;
+          const baseSw = dup ? 2.65 : cite ? 2.2 : 0.8;
           if (d.isPicture) {
             core
               .attr('x', d.x - d.radius)
@@ -3535,6 +3858,7 @@ export default {
             queryIndex,
             query,
             rag: d.rag,
+            _anchorClient: { x: event.clientX, y: event.clientY },
           });
         })
         .on('pointerdown', (event, d) => {
@@ -3751,13 +4075,11 @@ export default {
         const sid =
           active.hoverTarget.sessionId || active.sessionId || this.activeSessionId;
         if (active.hoverTarget.mode === 'merge' && active.cardKey !== active.hoverTarget.key) {
-          this.mergeStrategies(
-            active.roundNumber,
-            active.queryIndex,
-            active.hoverTarget.roundNumber,
-            active.hoverTarget.queryIndex,
-            sid
-          );
+          const hostKey = active.hoverTarget.key;
+          const memberKey = active.cardKey;
+          if (hostKey && memberKey) {
+            this.applyVisualStrategyMerge(hostKey, memberKey);
+          }
         } else if (active.hoverTarget.mode === 'swap' && active.cardKey !== active.hoverTarget.key) {
           this.swapStrategies(
             active.roundNumber,
@@ -4064,8 +4386,7 @@ export default {
           throw new Error(data.detail || `HTTP ${resp.status}`);
         }
         if (data.path) {
-          this.forkExperimentSource = data.path;
-          this.selectedDataFile = data.path;
+          this.syncFrontendExperimentFileAfterServerWrite(data.path);
         }
 
         const sid = sessionIdRaw || this.activeSessionId || 'default';
@@ -4430,14 +4751,28 @@ export default {
         ...retrievalResult,
         evaluation: evaluation || retrievalResult.evaluation
       };
-      
+
+      let anchorClient = null;
+      let ctx = context;
+      if (ctx && ctx._anchorClient) {
+        const ac = ctx._anchorClient;
+        if (ac && Number.isFinite(Number(ac.x)) && Number.isFinite(Number(ac.y))) {
+          anchorClient = { x: Number(ac.x), y: Number(ac.y) };
+        }
+        ctx = { ...ctx };
+        delete ctx._anchorClient;
+      }
+
       // 转换数据格式为ItemDetail需要的格式（复用store中的逻辑）
       const processedData = this.processRagResultForDetail(dataWithEvaluation);
-      
+
       // 显示弹窗
       this.selectedPointDetail = processedData;
-      this.selectedPointContext = context || null;
+      this.selectedPointContext = ctx || null;
       this.showPointDetailModal = true;
+      this.$nextTick(() => {
+        this.positionPointDetailFloatNear(anchorClient);
+      });
     },
     
     // 处理RAG结果为ItemDetail需要的格式（复用store中的逻辑）
@@ -4495,10 +4830,22 @@ export default {
         textContent = parsedMetadata.content;
       }
 
-      const paperTitleForDetail = parsedMetadata?.paper_title || '';
+      const contentTitle =
+        ragResult.content &&
+        typeof ragResult.content === 'object' &&
+        ragResult.content.title != null &&
+        String(ragResult.content.title).trim()
+          ? String(ragResult.content.title).trim()
+          : '';
+      const metaPaperName =
+        ragResult.metadata && typeof ragResult.metadata === 'object' && ragResult.metadata.paper_name != null
+          ? String(ragResult.metadata.paper_name).trim()
+          : '';
+      const paperTitleForDetail =
+        contentTitle || parsedMetadata?.paper_title || metaPaperName || '';
       const titleFromMeta =
         parsedMetadata?.figure_title ||
-        ragResult.content?.title ||
+        contentTitle ||
         ragResult.metadata?.title ||
         paperTitleForDetail ||
         '';
@@ -4559,7 +4906,85 @@ export default {
       };
     },
     
+    clampPointDetailFloat(left, top) {
+      const margin = 6;
+      const el = this.$refs.pointDetailFloatEl;
+      let w = 400;
+      let h = 220;
+      if (el && typeof el.getBoundingClientRect === 'function') {
+        const r = el.getBoundingClientRect();
+        if (r.width > 1) w = r.width;
+        if (r.height > 1) h = r.height;
+      }
+      const maxL = Math.max(margin, window.innerWidth - w - margin);
+      const maxT = Math.max(margin, window.innerHeight - h - margin);
+      return {
+        left: Math.min(Math.max(margin, left), maxL),
+        top: Math.min(Math.max(margin, top), maxT),
+      };
+    },
+
+    positionPointDetailFloatNear(anchorClient) {
+      const margin = 8;
+      const offset = 12;
+      const cardW = 400;
+      const hGuess = Math.min(window.innerHeight * 0.45, 420);
+      let left;
+      let top;
+      if (anchorClient) {
+        left = anchorClient.x + offset;
+        top = anchorClient.y + offset;
+        if (left + cardW > window.innerWidth - margin) {
+          left = anchorClient.x - cardW - offset;
+        }
+        if (top + hGuess > window.innerHeight - margin) {
+          top = anchorClient.y - hGuess - offset;
+        }
+      } else {
+        left = window.innerWidth - cardW - 20;
+        top = window.innerHeight * 0.16;
+      }
+      if (left + cardW > window.innerWidth - margin) left = window.innerWidth - cardW - margin;
+      if (left < margin) left = margin;
+      if (top < margin) top = margin;
+      this.pointDetailFloatPos = this.clampPointDetailFloat(left, top);
+    },
+
+    startPointDetailDrag(e) {
+      if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('.close-btn')) return;
+      this.endPointDetailDrag();
+      this.pointDetailDragState = {
+        startX: e.clientX,
+        startY: e.clientY,
+        origLeft: this.pointDetailFloatPos.left,
+        origTop: this.pointDetailFloatPos.top,
+      };
+      window.addEventListener('mousemove', this.onPointDetailDragMove);
+      window.addEventListener('mouseup', this.onPointDetailDragEnd);
+    },
+
+    onPointDetailDragMove(e) {
+      const st = this.pointDetailDragState;
+      if (!st) return;
+      const dx = e.clientX - st.startX;
+      const dy = e.clientY - st.startY;
+      const next = this.clampPointDetailFloat(st.origLeft + dx, st.origTop + dy);
+      this.pointDetailFloatPos = next;
+    },
+
+    onPointDetailDragEnd() {
+      this.endPointDetailDrag();
+    },
+
+    endPointDetailDrag() {
+      window.removeEventListener('mousemove', this.onPointDetailDragMove);
+      window.removeEventListener('mouseup', this.onPointDetailDragEnd);
+      this.pointDetailDragState = null;
+    },
+
     closePointDetailModal() {
+      this.endPointDetailDrag();
       this.showPointDetailModal = false;
       this.selectedPointDetail = null;
       this.selectedPointContext = null;
@@ -4677,10 +5102,10 @@ export default {
     strategyCardEvalStatSegments(card) {
       const c = this.strategyCardEvalCounts(card);
       return [
-        { action: 'GROW', label: 'GROW', count: c.GROW, color: '#379b61' },
-        { action: 'KEEP', label: 'KEEP', count: c.KEEP, color: '#eec316' },
-        { action: 'PRUNE', label: 'PRUNE', count: c.PRUNE, color: '#dc3545' },
-        { action: 'UNKNOWN', label: 'UNKNOWN', count: c.UNKNOWN, color: '#9AA3AD' },
+        { action: 'GROW', label: 'GROW', count: c.GROW, color: EVIDENCE_ACTION_HEX.GROW },
+        { action: 'KEEP', label: 'KEEP', count: c.KEEP, color: EVIDENCE_ACTION_HEX.KEEP },
+        { action: 'PRUNE', label: 'PRUNE', count: c.PRUNE, color: EVIDENCE_ACTION_HEX.PRUNE },
+        { action: 'UNKNOWN', label: 'UNKNOWN', count: c.UNKNOWN, color: EVIDENCE_ACTION_HEX.UNKNOWN },
       ];
     },
 
@@ -5010,6 +5435,22 @@ export default {
       });
     },
 
+    /**
+     * 后端落盘接口返回的相对路径（experiment_data 下）：与左栏当前选择的 JSON、fork 源、store 对齐。
+     * 无 _user2 时后端会新建 *_user2.json，此处会把 selectedDataFile 切到该文件，与磁盘一致。
+     */
+    syncFrontendExperimentFileAfterServerWrite(relPath) {
+      const p = String(relPath || '').trim().replace(/\\/g, '/');
+      if (!p) return;
+      this.forkExperimentSource = p;
+      this.selectedDataFile = p;
+      try {
+        this.$store.commit('setExperimentSourceFile', p);
+      } catch (e) {
+        void 0;
+      }
+    },
+
     async persistPlanUserdoBatch(operations) {
       const sourcePath = (this.forkExperimentSource || this.selectedDataFile || '').trim();
       if (!sourcePath || !Array.isArray(operations) || operations.length === 0) return;
@@ -5028,8 +5469,7 @@ export default {
         throw new Error(data.detail || data.error || `HTTP ${resp.status}`);
       }
       if (data.path) {
-        this.forkExperimentSource = data.path;
-        this.selectedDataFile = data.path;
+        this.syncFrontendExperimentFileAfterServerWrite(data.path);
       }
     },
 
@@ -5060,8 +5500,7 @@ export default {
         throw new Error(data.detail || `HTTP ${resp.status}`);
       }
       if (data.path) {
-        this.forkExperimentSource = data.path;
-        this.selectedDataFile = data.path;
+        this.syncFrontendExperimentFileAfterServerWrite(data.path);
       }
       return data;
     },
@@ -5196,8 +5635,7 @@ export default {
           throw new Error(data.detail || `HTTP ${resp.status}`);
         }
         if (data.path) {
-          this.forkExperimentSource = data.path;
-          this.selectedDataFile = data.path;
+          this.syncFrontendExperimentFileAfterServerWrite(data.path);
         }
 
         // Apply locally（与 server orphan 追加一致：近邻等若原先不在 rag_results 则插入一条）
@@ -5296,96 +5734,174 @@ export default {
         alert(`Failed to apply: ${error.message}`);
       }
     },
-    
-    // 高亮全局地图中策略卡片对应的点
-    highlightPlanPointsInGlobalMap(query) {
-      if (!query.rag_results || query.rag_results.length === 0) {
+
+    cancelPendingOperations(row) {
+      const qi = row?.queryIndex;
+      const opsToCancel = this.pendingPointOperations.filter((p) => {
+        if (p.sessionId !== row.sessionId || p.roundNumber !== row.roundNumber) return false;
+        if (p.planTool !== row.toolName) return false;
+        if (qi != null && Number.isFinite(Number(qi)) && p.ctx && p.ctx.queryIndex != null) {
+          return Number(p.ctx.queryIndex) === Number(qi);
+        }
+        return true;
+      });
+      if (!opsToCancel.length) return;
+      this.pendingPointOperations = this.pendingPointOperations.filter((p) => !opsToCancel.includes(p));
+      this.closePointDetailModal();
+      this.$nextTick(() => {
+        this.drawRiverChart();
+        this.emitUserOperationsChange();
+      });
+    },
+
+    /** hypothesis assigned_plan_ids（round_R_track_T）→ 策略卡 key 列表 */
+    strategyKeysFromAssignedPlanIds(planIds) {
+      const keys = [];
+      const sess = String(this.experimentResult?.session_id || this.activeSessionId || '').trim();
+      const all = this.getAllRounds();
+      for (const pid of planIds || []) {
+        const m = /^round_(\d+)_track_(\d+)$/i.exec(String(pid || '').trim());
+        if (!m) continue;
+        const rn = parseInt(m[1], 10);
+        const track = parseInt(m[2], 10);
+        let round = null;
+        if (sess) {
+          const candidates = all.filter(
+            (r) =>
+              r.round_number === rn &&
+              (String(r._sessionId || '') === sess || String(r._sessionId || 'default') === sess)
+          );
+          round = candidates[0];
+        }
+        if (!round) round = all.find((r) => r.round_number === rn);
+        if (!round) continue;
+        const gck = round.__gridColKey || riverGrid.gridColumnKey(round);
+        keys.push(`${gck}#${track}`);
+      }
+      return [...new Set(keys)];
+    },
+
+    resolveQueriesFromStrategyKeys(keys) {
+      const out = [];
+      const seen = new Set();
+      (keys || []).forEach((key) => {
+        const k = String(key || '');
+        const hash = k.lastIndexOf('#');
+        if (hash <= 0) return;
+        const gck = k.slice(0, hash);
+        const qi = Number(k.slice(hash + 1));
+        if (!Number.isFinite(qi) || qi < 0) return;
+        const round = this.getAllRounds().find(
+          (r) => (r.__gridColKey || riverGrid.gridColumnKey(r)) === gck
+        );
+        const query = round?.query_results?.[qi];
+        if (!query || riverGrid.isStrategySlotTombstone(query)) return;
+        const sid = `${gck}#${qi}`;
+        if (seen.has(sid)) return;
+        seen.add(sid);
+        out.push(query);
+      });
+      return out;
+    },
+
+    syncGlobalMapHighlightForIrPlanLocate(strategyKeys) {
+      const keys = Array.isArray(strategyKeys) ? strategyKeys : [];
+      if (!keys.length) {
+        const info = this.getActiveStrategyInfo();
+        if (info?.query?.rag_results?.length) {
+          this.highlightPlanPointsInGlobalMap(info.query);
+        } else {
+          this.highlightedPlanPoints = {};
+          if (this.globalMapPoints.length > 0) this.drawGlobalMap();
+        }
         return;
       }
+      const queries = this.resolveQueriesFromStrategyKeys(keys);
+      this.highlightMergedQueriesOnGlobalMap(queries);
+    },
 
-      // 清空之前的高亮
-      this.highlightedPlanPoints = {};
+    accumulateHighlightFromRag(rag) {
+      const nodeId = rag.retrieval_result?.id;
+      if (!nodeId) return;
 
-      // 遍历策略的所有结果，提取节点ID和评估信息
-      query.rag_results.forEach(rag => {
-        const nodeId = rag.retrieval_result?.id;
-        if (!nodeId) return;
+      let branchAction = rag.evaluation?.branch_action || 'UNKNOWN';
 
-        // 获取评估信息
-        let branchAction = rag.evaluation?.branch_action || 'UNKNOWN';
-        
-        // 如果是在逐步渲染模式下，检查 planStates
-        for (const [, planState] of Object.entries(this.planStates)) {
-          if (planState.node_ids.includes(nodeId)) {
-            if (planState.evaluated_nodes[nodeId]) {
-              branchAction = planState.evaluated_nodes[nodeId].branch_action || 'UNKNOWN';
-            } else {
-              branchAction = 'PENDING'; // 检索完成但未评估
-            }
-            break;
-          }
-        }
-
-        // 在全局地图中查找匹配的点（支持多种ID格式）
-        const idStr = nodeId.toString();
-        let matchedPoint = null;
-        
-        // 方法1: 直接匹配 id 字段
-        matchedPoint = this.globalMapPoints.find(p => {
-          if (p.id === idStr || p.id === nodeId) return true;
-          return false;
-        });
-        
-        // 方法2: 匹配 metadata 中的 figure_id 或 id
-        if (!matchedPoint) {
-          matchedPoint = this.globalMapPoints.find(p => {
-            try {
-              if (p.metadata) {
-                let metadataObj = p.metadata;
-                if (typeof metadataObj === 'string') {
-                  metadataObj = JSON.parse(metadataObj);
-                }
-                if (metadataObj.figure_id === idStr || metadataObj.id === idStr) {
-                  return true;
-                }
-                // 检查嵌套的metadata
-                if (metadataObj.metadata && typeof metadataObj.metadata === 'string') {
-                  const innerMetadata = JSON.parse(metadataObj.metadata);
-                  if (innerMetadata.figure_id === idStr || innerMetadata.id === idStr) {
-                    return true;
-                  }
-                }
-              }
-            } catch (e) {
-              // 忽略解析错误
-            }
-            return false;
-          });
-        }
-
-        // 如果找到匹配的点，存储高亮信息（使用全局地图点的实际ID）
-        if (matchedPoint) {
-          const actualId = matchedPoint.id || idStr;
-          this.highlightedPlanPoints[actualId] = {
-            branch_action: branchAction,
-            evaluation: rag.evaluation
-          };
+      for (const [, planState] of Object.entries(this.planStates)) {
+        const nids = planState && planState.node_ids;
+        if (!Array.isArray(nids) || !nids.includes(nodeId)) continue;
+        if (planState.evaluated_nodes && planState.evaluated_nodes[nodeId]) {
+          branchAction = planState.evaluated_nodes[nodeId].branch_action || 'UNKNOWN';
         } else {
-          // 如果没找到，也存储原始ID（可能后续会匹配）
-          this.highlightedPlanPoints[idStr] = {
-            branch_action: branchAction,
-            evaluation: rag.evaluation
-          };
+          branchAction = 'PENDING';
         }
+        break;
+      }
+
+      const idStr = nodeId.toString();
+      let matchedPoint = null;
+
+      matchedPoint = this.globalMapPoints.find((p) => {
+        if (p.id === idStr || p.id === nodeId) return true;
+        return false;
       });
 
+      if (!matchedPoint) {
+        matchedPoint = this.globalMapPoints.find((p) => {
+          try {
+            if (p.metadata) {
+              let metadataObj = p.metadata;
+              if (typeof metadataObj === 'string') {
+                metadataObj = JSON.parse(metadataObj);
+              }
+              if (metadataObj.figure_id === idStr || metadataObj.id === idStr) {
+                return true;
+              }
+              if (metadataObj.metadata && typeof metadataObj.metadata === 'string') {
+                const innerMetadata = JSON.parse(metadataObj.metadata);
+                if (innerMetadata.figure_id === idStr || innerMetadata.id === idStr) {
+                  return true;
+                }
+              }
+            }
+          } catch (e) {
+            /* ignore */
+          }
+          return false;
+        });
+      }
+
+      if (matchedPoint) {
+        const actualId = matchedPoint.id || idStr;
+        this.highlightedPlanPoints[actualId] = {
+          branch_action: branchAction,
+          evaluation: rag.evaluation
+        };
+      } else {
+        this.highlightedPlanPoints[idStr] = {
+          branch_action: branchAction,
+          evaluation: rag.evaluation
+        };
+      }
+    },
+
+    highlightMergedQueriesOnGlobalMap(queries) {
+      this.highlightedPlanPoints = {};
+      (queries || []).forEach((query) => {
+        (query?.rag_results || []).forEach((rag) => this.accumulateHighlightFromRag(rag));
+      });
       const highlightedCount = Object.keys(this.highlightedPlanPoints).length;
       console.log(`高亮了 ${highlightedCount} 个点在全局地图中`);
-      
-      // 重新绘制全局地图以应用高亮效果
       if (this.globalMapPoints.length > 0) {
         this.drawGlobalMap();
       }
+    },
+
+    // 高亮全局地图中策略卡片对应的点
+    highlightPlanPointsInGlobalMap(query) {
+      if (!query?.rag_results?.length) {
+        return;
+      }
+      this.highlightMergedQueriesOnGlobalMap([query]);
     },
 
     // 取消全局地图的高亮
@@ -5870,6 +6386,11 @@ export default {
         this.insertContinuePlaceholder(card);
         return;
       }
+      if (a === 'M') {
+        if (card?.key) this.splitVisualStrategyMerge(card.key);
+        this.$nextTick(() => this.drawRiverChart());
+        return;
+      }
     },
 
     getCardGridRow(card) {
@@ -5962,10 +6483,20 @@ export default {
         roundsArr.sort((a, b) => Number(a.round_number ?? 0) - Number(b.round_number ?? 0));
       }
       if (!Array.isArray(roundObj.query_results)) roundObj.query_results = [];
-      const idx = Math.max(0, row - 1);
-      while (roundObj.query_results.length <= idx) {
-        roundObj.query_results.push({ orchestrator_plan: null, rag_results: [] });
-      }
+      const srcRect = baseCard?.rect;
+      const continueSourceRect =
+        srcRect &&
+        Number.isFinite(Number(srcRect.x)) &&
+        Number.isFinite(Number(srcRect.y)) &&
+        Number.isFinite(Number(srcRect.width)) &&
+        Number.isFinite(Number(srcRect.height))
+          ? {
+              x: Number(srcRect.x),
+              y: Number(srcRect.y),
+              width: Number(srcRect.width),
+              height: Number(srcRect.height),
+            }
+          : null;
 
       const baseText = String(this.getStrategyCardDraftQuery(baseCard) || '').trim();
       const basePlan = baseCard?.query?.orchestrator_plan || null;
@@ -5990,7 +6521,7 @@ export default {
         }
       }
 
-      roundObj.query_results.splice(idx, 1, {
+      const newQuery = {
         orchestrator_plan: {
           action: 'call_tool',
           tool_name: 'auto_continue_pending',
@@ -6008,9 +6539,11 @@ export default {
           base_query_index: Number(baseCard?.queryIndex ?? 0),
           base_query_text: baseText,
           base_plan: basePlan,
-        }
-      });
-      const placeholderKey = this.getStrategyKey(roundObj, idx);
+          continue_source_rect: continueSourceRect,
+        },
+      };
+      roundObj.query_results.push(newQuery);
+      const placeholderKey = this.getStrategyKey(roundObj, roundObj.query_results.length - 1);
       this.strategyCardContinueTool = {
         ...this.strategyCardContinueTool,
         [placeholderKey]: 'semantic',
@@ -6638,16 +7171,13 @@ export default {
           const highlightInfo = getHighlightInfo(d);
           if (highlightInfo) {
             const action = highlightInfo.branch_action;
-            if (action === 'GROW') {
-              return '#379b61'; // 绿色
-            } else if (action === 'PRUNE') {
-              return '#dc3545'; // 红色
-            } else if (action === 'KEEP') {
-              return '#eec316'; // 黄色
-            } else if (action === 'PENDING') {
+            if (action === 'PENDING') {
               return '#6c757d'; // 灰色（待评估）
             }
-            return '#999999';
+            if (action === 'GROW' || action === 'PRUNE' || action === 'KEEP') {
+              return getEvidenceActionColor(action);
+            }
+            return getEvidenceActionColor('UNKNOWN');
           }
           if (clusterSelId != null && d._clusterId === clusterSelId) {
             return '#1e6bb8'; // 聚类选中高亮       TODOLIST
@@ -6974,6 +7504,9 @@ export default {
       this.strategyOffsets = {};
       this.draggingStrategy = null;
       this.gridMetrics = null;
+      this.visualMergeHostMembers = {};
+      this.visualMergeMemberHost = {};
+      this.visualMergeEpoch = 0;
     },
 
     toggleLabels() {
@@ -7024,6 +7557,7 @@ export default {
 
   beforeUnmount() {
     window.removeEventListener('resize', this.handleResize);
+    this.endPointDetailDrag();
   }
 };
 </script>
@@ -7107,9 +7641,9 @@ svg {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 8px;
-  font-size: 11px;
-  font-weight: 800;
+  padding: 4px;
+  font-size: 24px;
+  font-weight: 600;
   color: #0e1629;
   background:#bae5fd37;
   border: 1px solid #bae5fd;
@@ -7130,6 +7664,7 @@ svg {
 .session-header-overlay.is-empty-prompt {
   pointer-events: auto;
   cursor: pointer;
+  font-size: 18px;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -7257,10 +7792,11 @@ svg {
   border-radius: 10px;
   padding: 0 10px;
   margin: 0;
-  font-size: 13px;
+  font-size: 20px;
+  width: 200px;
   font-weight: 700;
   line-height: 1.2;
-  color: #4f46e5;
+  color: #4693e5;
   background: rgba(255, 255, 255, 0.95);
   box-shadow:
     0 0 0 2px rgba(148, 163, 184, 0.45),
@@ -7385,7 +7921,11 @@ svg {
 
 .strategy-card.is-active {
   border-color: rgba(14,165,233,0.9);
-  box-shadow: 0 12px 28px rgba(14,165,233,0.18);
+  /* box-shadow: 0 12px 28px rgba(14,165,233,0.18); */
+}
+
+.strategy-card.is-assigned-plan-highlight {
+  border-color: rgba(14,165,233,0.9);
 }
 
 .strategy-card.highlight-parent-source {
@@ -7548,6 +8088,12 @@ svg {
   box-shadow: inset 0 0 0 1px rgba(239,68,68,0.22);
 }
 
+.card-circle-btn-merge {
+  background: rgba(245,158,11,0.16);
+  color: rgba(120,53,15,0.96);
+  box-shadow: inset 0 0 0 1px rgba(245,158,11,0.38);
+}
+
 .strategy-card-header-line {
   display: flex;
   align-items: center;
@@ -7564,7 +8110,7 @@ svg {
   border-radius: 6px;
   border: 1px solid rgba(203,213,225,0.95);
   background: rgba(255,255,255,0.95);
-  font-size: 12px;
+  font-size: 24px;
   line-height: 1.25;
   color: #334155;
   outline: none;
@@ -7574,6 +8120,7 @@ svg {
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: none;
+  margin-top: 4px;
   -ms-overflow-style: none;
 }
 
@@ -8049,6 +8596,77 @@ svg {
   max-height: 90vh;
 }
 
+/* 数据点详情改为悬浮卡片：不使用全屏遮罩 */
+.point-detail-float-wrap {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 2100;
+  pointer-events: none; /* 不影响底层阅读/交互 */
+}
+
+.point-detail-float {
+  pointer-events: auto;
+  width: 400px;          /* 约为原来的一半 */
+  max-width: 45vw;       /* 小屏自适应 */
+  max-height: 45vh;      /* 约为原来的一半 */
+  display: flex;
+  flex-direction: column;
+  background: rgba(255, 255, 255, 0.98);
+  border: 1px solid rgba(226, 232, 240, 0.95);
+  border-radius: 12px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.22);
+  overflow: hidden;
+}
+
+.point-detail-float-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-bottom: 1px solid rgba(226, 232, 240, 0.95);
+  background: rgba(248, 250, 252, 0.98);
+  color: #0f172a;
+  cursor: grab;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.point-detail-float-header:active {
+  cursor: grabbing;
+}
+
+.point-detail-float-header h2 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}
+
+.point-detail-float-header .close-btn {
+  background: transparent;
+  color: #64748b;
+  font-size: 16px;
+  padding: 0 4px;
+  border-radius: 6px;
+  transform: none;
+}
+
+.point-detail-float-header .close-btn:hover {
+  background: rgba(148, 163, 184, 0.18);
+  color: #0f172a;
+  transform: none;
+}
+
+.point-detail-float-body {
+  padding: 8px 10px;
+  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 .point-detail-modal .modal-header {
   padding: 10px 16px;
   border-bottom-width: 1px;
@@ -8170,7 +8788,7 @@ svg {
   border: 1px solid #ddd;
   border-radius: 4px;
   padding: 15px;
-  font-family: 'Courier New', monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.6;
   white-space: pre-wrap;
@@ -8316,7 +8934,7 @@ svg {
   background: #f1f3f5;
   padding: 2px 6px;
   border-radius: 4px;
-  font-family: 'Courier New', monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
   color: #e83e8c;
 }
@@ -8328,6 +8946,7 @@ svg {
   overflow-x: auto;
   border-left: 4px solid #4A90E2;
   margin: 15px 0;
+  font-family: var(--font-mono);
 }
 
 .summary-content pre code {
@@ -8656,6 +9275,11 @@ svg {
 }
 
 .strategy-card.is-active {
+  border-color: rgba(14,165,233,0.9);
+  box-shadow: 0 12px 28px rgba(14,165,233,0.18);
+}
+
+.strategy-card.is-assigned-plan-highlight {
   border-color: rgba(14,165,233,0.9);
   box-shadow: 0 12px 28px rgba(14,165,233,0.18);
 }
@@ -9004,8 +9628,40 @@ svg {
   box-shadow: 0 0 0 3px rgba(14,165,233,0.10), 0 14px 34px rgba(14,165,233,0.10) !important;
 }
 
+.strategy-card.is-assigned-plan-highlight {
+  border-color: rgba(14,165,233,0.92) !important;
+  box-shadow: 0 0 0 3px rgba(14,165,233,0.10), 0 14px 34px rgba(14,165,233,0.10) !important;
+}
+
 .strategy-card.is-metadata {
   border-color: rgba(34,197,94,0.72) !important;
+}
+
+.strategy-card.has-userdo {
+  border-color: rgba(234, 88, 12, 0.95) !important;
+  box-shadow:
+    0 0 0 2px rgba(251, 146, 60, 0.3),
+    0 10px 28px rgba(15, 23, 42, 0.07) !important;
+}
+
+#enhanced-river-chart .strategy-card.has-userdo {
+  border-color: rgba(234, 88, 12, 0.95) !important;
+  box-shadow:
+    0 0 0 2px rgba(251, 146, 60, 0.35),
+    0 10px 28px rgba(15, 23, 42, 0.07) !important;
+}
+
+.strategy-card.has-userdo:hover {
+  box-shadow:
+    0 0 0 2px rgba(251, 146, 60, 0.38),
+    0 14px 34px rgba(15, 23, 42, 0.1) !important;
+}
+
+.strategy-card.has-userdo.is-active {
+  border-color: rgba(234, 88, 12, 0.98) !important;
+  box-shadow:
+    0 0 0 3px rgba(251, 146, 60, 0.28),
+    0 14px 34px rgba(234, 88, 12, 0.12) !important;
 }
 
 .strategy-card-header {

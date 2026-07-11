@@ -49,10 +49,13 @@
             :rag-collection="ragCollection"
             @open-point-detail="openPointDetailFromApp"
             @apply-operations="applyRowOperations"
+            @cancel-operations="cancelRowOperations"
             @centroid-neighbors-grow="onCentroidNeighborsGrow"
             @queue-point-eval-from-ctx="onQueuePointEvalFromCtx"
           />
-          <DetailView />
+          <div class="right-panel-detail">
+            <DetailView />
+          </div>
         </aside>
       </div>
     </div>
@@ -95,14 +98,24 @@ export default {
     };
   },
   methods: {
-    openPointDetailFromApp(ctx) {
+    openPointDetailFromApp(ctx, ev) {
       if (this.$refs.riverChart && typeof this.$refs.riverChart.showDetail === 'function' && ctx && ctx.rag) {
-        this.$refs.riverChart.showDetail(ctx.rag.retrieval_result, ctx.rag.evaluation, ctx);
+        const anchor =
+          ev && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)
+            ? { x: ev.clientX, y: ev.clientY }
+            : null;
+        const payload = anchor ? { ...ctx, _anchorClient: anchor } : ctx;
+        this.$refs.riverChart.showDetail(ctx.rag.retrieval_result, ctx.rag.evaluation, payload);
       }
     },
     applyRowOperations(row) {
       if (this.$refs.riverChart && typeof this.$refs.riverChart.applyPendingOperations === 'function') {
         this.$refs.riverChart.applyPendingOperations(row);
+      }
+    },
+    cancelRowOperations(row) {
+      if (this.$refs.riverChart && typeof this.$refs.riverChart.cancelPendingOperations === 'function') {
+        this.$refs.riverChart.cancelPendingOperations(row);
       }
     },
     onQueuePointEvalFromCtx(payload) {
@@ -264,6 +277,15 @@ export default {
 
 .right-panel {
   background-color: #f8f9fa;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* UserOperationsPanel 固定比例后，保证下方 Interactive Report 始终参与分高，避免高度被挤成 0 */
+.right-panel-detail {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
